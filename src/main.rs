@@ -1274,16 +1274,18 @@ impl NubiClient {
         Ok(result)
     }
 
-    async fn promote_template(&self, room_id: &str, name: Option<&str>) -> Result<Value, String> {
+    async fn promote_template(
+        &self,
+        room_id: &str,
+        name: Option<&str>,
+        start: bool,
+    ) -> Result<Value, String> {
         let path = format!(
             "/v1/spaces/{}/rooms/{}/promote",
             self.space_id().await,
             urlencoding::encode(room_id)
         );
-        let body = match name {
-            Some(n) => json!({ "name": n }),
-            None => json!({}),
-        };
+        let body = promote_body(name, start);
         let meta = self
             .request(reqwest::Method::POST, &path, Some(body))
             .await?;
@@ -1295,6 +1297,9 @@ impl NubiClient {
         });
         if let Some(url) = self.room_url("steps", new_room_id).await {
             result["url"] = json!(url);
+        }
+        if !start {
+            result["queued"] = json!(true);
         }
         Ok(result)
     }
@@ -2673,12 +2678,13 @@ fn tools_list_full() -> Value {
             },
             {
                 "name": "nubi_start_work_from_template",
-                "description": "Start a Work from a Work template: a copy of its steps that runs now. The steps with nothing to wait on start and their assignees are told. Returns the new Work's room id and url.",
+                "description": "Start a Work from a Work template: a copy of its steps that runs now. The steps with nothing to wait on start and their assignees are told. With `start: false` the new Work is queued instead: nothing runs until nubi_start_work. Returns the new Work's room id and url.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "room_id": { "type": "string", "description": "The template's room id (from nubi_list_work_templates)" },
-                        "name": { "type": "string", "description": "A name for the new Work. Default: the template's name" }
+                        "name": { "type": "string", "description": "A name for the new Work. Default: the template's name" },
+                        "start": { "type": "boolean", "description": "Optional, default true: the first steps start now. false: create it queued, so nothing runs until nubi_start_work." }
                     },
                     "required": ["room_id"]
                 }
@@ -3153,7 +3159,8 @@ async fn handle_tool_call(
         "nubi_start_work_from_template" | "nubi_promote_workflow" => {
             let room_id = args["room_id"].as_str().ok_or("room_id required")?;
             let name = args["name"].as_str();
-            client.promote_template(room_id, name).await
+            let start = start_arg(args)?;
+            client.promote_template(room_id, name, start).await
         }
         "nubi_add_steps" | "nubi_edit_step" | "nubi_remove_steps" | "nubi_update_steps" => {
             let room_id = args["room_id"].as_str().ok_or("room_id required")?;
@@ -4078,6 +4085,19 @@ fn parent_room_arg(args: &Value) -> Option<&str> {
         .filter(|s| !s.trim().is_empty())
 }
 
+/// The body that promotes a template: `start` only when queuing, so a
+/// default promote is the same request as before.
+fn promote_body(name: Option<&str>, start: bool) -> Value {
+    let mut body = json!({});
+    if let Some(n) = name {
+        body["name"] = json!(n);
+    }
+    if !start {
+        body["start"] = json!(false);
+    }
+    body
+}
+
 /// Whether a new Work starts now (`start`, default true) or waits queued.
 fn start_arg(args: &Value) -> Result<bool, String> {
     match args.get("start") {
@@ -4346,6 +4366,20 @@ mod tests {
     }
 
     #[test]
+    fn a_promote_sends_start_only_when_queuing() {
+        assert_eq!(promote_body(None, true), json!({}));
+        assert_eq!(
+            promote_body(Some("Run 2"), true),
+            json!({ "name": "Run 2" })
+        );
+        assert_eq!(promote_body(None, false), json!({ "start": false }));
+        assert_eq!(
+            promote_body(Some("Run 2"), false),
+            json!({ "name": "Run 2", "start": false })
+        );
+    }
+
+    #[test]
     fn a_queued_work_sends_start_false() {
         let steps = json!([{ "id": "a", "assignees": ["ada"], "description": "Design" }]);
         let body = create_steps_body("Ship", None, &steps, false, false);
@@ -4510,6 +4544,10 @@ mod tests {
             json!(["room_id"])
         );
         let promote = find("nubi_start_work_from_template");
+        assert_eq!(
+            promote["inputSchema"]["properties"]["start"]["type"],
+            "boolean"
+        );
         assert!(tools.iter().all(|t| t["name"] != "nubi_promote_workflow"));
         assert_eq!(promote["inputSchema"]["required"], json!(["room_id"]));
         assert_eq!(
@@ -5034,6 +5072,15 @@ mod tests {
                 ),
             )
             .route(
+                "/v1/spaces/{space}/rooms/{room}/promote",
+                axum::routing::post(
+                    |State(sent): State<SentBodies>, axum::Json(body): axum::Json<Value>| async move {
+                        sent.lock().await.push(body);
+                        axum::Json(json!({ "id": "w2", "name": "Run", "kind": { "steps": [] } }))
+                    },
+                ),
+            )
+            .route(
                 "/v1/spaces/{space}/rooms/{room}/start",
                 axum::routing::post(
                     move |State(sent): State<SentBodies>,
@@ -5112,6 +5159,40 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("start must be"), "{err}");
         assert!(sent.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn start_work_from_template_sends_start_only_when_false() {
+        let (client, sent) = spawn_work_engine(200).await;
+        let out = call_work_tool(
+            &client,
+            "nubi_start_work_from_template",
+            json!({ "room_id": "t1", "start": false }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["queued"], true);
+        assert_eq!(sent.lock().await[0], json!({ "start": false }));
+
+        let out = call_work_tool(
+            &client,
+            "nubi_start_work_from_template",
+            json!({ "room_id": "t1" }),
+        )
+        .await
+        .unwrap();
+        assert!(out.get("queued").is_none(), "{out}");
+        assert_eq!(sent.lock().await[1], json!({}));
+
+        let err = call_work_tool(
+            &client,
+            "nubi_start_work_from_template",
+            json!({ "room_id": "t1", "start": "false" }),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("start must be"), "{err}");
+        assert_eq!(sent.lock().await.len(), 2);
     }
 
     #[tokio::test]
