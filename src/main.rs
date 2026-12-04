@@ -4106,8 +4106,13 @@ fn start_work_error(status: reqwest::StatusCode, body: &Value) -> String {
         StatusCode::CONFLICT => {
             "this Work is not queued: it already started or is complete, so there is nothing to start"
         }
-        StatusCode::BAD_REQUEST => {
+        // The engine answers 400 both for a template and for a room that
+        // isn't a Work at all; only the first should point at templates.
+        StatusCode::BAD_REQUEST if engine_message(body).contains("template") => {
             "this is a Work template, which doesn't run: start a Work from it with nubi_start_work_from_template"
+        }
+        StatusCode::BAD_REQUEST => {
+            "this room isn't a Work, so it can't be started: nubi_start_work only starts a queued Work"
         }
         StatusCode::FORBIDDEN => {
             "only the Work's owner or a space owner/admin can start it; being assigned a step is not enough"
@@ -4125,6 +4130,11 @@ fn start_work_error(status: reqwest::StatusCode, body: &Value) -> String {
     } else {
         format!("{} (HTTP {}{})", reason, status, detail)
     }
+}
+
+/// The engine's error message (`{"error":{"message":…}}`), or "" when absent.
+fn engine_message(body: &Value) -> &str {
+    body["error"]["message"].as_str().unwrap_or("")
 }
 
 /// The body that creates a workflow, optionally tracked from `parent_room_id`.
@@ -4385,11 +4395,21 @@ mod tests {
         let conflict = start_work_error(StatusCode::CONFLICT, &body("not_queued"));
         assert!(conflict.contains("not queued"), "{conflict}");
         assert!(conflict.contains("not_queued"), "{conflict}");
-        let template = start_work_error(StatusCode::BAD_REQUEST, &body("bad_request"));
+        let template = start_work_error(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": { "code": "bad_request",
+                "message": "room is a workflow template: promote it to start a Work" } }),
+        );
         assert!(
             template.contains("nubi_start_work_from_template"),
             "{template}"
         );
+        let not_steps = start_work_error(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": { "code": "bad_request", "message": "room is not a Steps room" } }),
+        );
+        assert!(!not_steps.contains("template"), "{not_steps}");
+        assert!(not_steps.contains("isn't a Work"), "{not_steps}");
         let forbidden = start_work_error(StatusCode::FORBIDDEN, &body("forbidden"));
         assert!(forbidden.contains("owner"), "{forbidden}");
         let other = start_work_error(StatusCode::INTERNAL_SERVER_ERROR, &json!("boom"));
