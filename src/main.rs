@@ -1006,9 +1006,10 @@ impl NubiClient {
         parent_room_id: Option<&str>,
         steps: &Value,
         is_template: bool,
+        start: bool,
     ) -> Result<Value, String> {
         let path = format!("/v1/spaces/{}/rooms", self.space_id().await);
-        let body = create_steps_body(name, parent_room_id, steps, is_template);
+        let body = create_steps_body(name, parent_room_id, steps, is_template, start);
         let meta = self
             .request(reqwest::Method::POST, &path, Some(body))
             .await?;
@@ -1020,7 +1021,34 @@ impl NubiClient {
         });
         if is_template {
             result["is_template"] = json!(true);
+        } else if !start {
+            result["queued"] = json!(true);
         }
+        if let Some(url) = self.room_url("steps", room_id).await {
+            result["url"] = json!(url);
+        }
+        Ok(result)
+    }
+
+    /// Start a queued Work: its first steps begin and their assignees are told.
+    async fn start_work(&self, room_id: &str) -> Result<Value, String> {
+        let path = format!(
+            "/v1/spaces/{}/rooms/{}/start",
+            self.space_id().await,
+            urlencoding::encode(room_id)
+        );
+        let (status, meta) = self
+            .request_with_status(reqwest::Method::POST, &path, Some(json!({})))
+            .await?;
+        if !status.is_success() {
+            return Err(start_work_error(status, &meta));
+        }
+        let mut result = json!({
+            "room_id": room_id,
+            "name": meta["name"],
+            "started": true,
+            "steps": meta["kind"]["steps"],
+        });
         if let Some(url) = self.room_url("steps", room_id).await {
             result["url"] = json!(url);
         }
@@ -2388,15 +2416,27 @@ fn tools_list_full() -> Value {
             },
             {
                 "name": "nubi_create_work",
-                "description": "Start a Work: steps with assignees and dependencies that run now. Each assignee is told when their step starts and completes it with nubi_complete_step. With `parent_room_id` the Work is tracked from that thread (a thread in a group room); without it the Work is standalone and its messages, notices and evidence live in its own room. One Work per piece of work: if one is already running for it (a PR, a task), change that one with nubi_add_steps, nubi_edit_step or nubi_remove_steps instead of starting another per commit or review round. Returns a `url` field: always share it so people can follow the progress.",
+                "description": "Start a Work: steps with assignees and dependencies that run now. Each assignee is told when their step starts and completes it with nubi_complete_step. With `start: false` the Work is created queued: it is visible and its members are invited, but no step starts and nobody is woken until it is started with nubi_start_work. With `parent_room_id` the Work is tracked from that thread (a thread in a group room); without it the Work is standalone and its messages, notices and evidence live in its own room. One Work per piece of work: if one is already running for it (a PR, a task), change that one with nubi_add_steps, nubi_edit_step or nubi_remove_steps instead of starting another per commit or review round. Returns a `url` field: always share it so people can follow the progress.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "name": { "type": "string", "description": "The Work's name" },
                         "parent_room_id": { "type": "string", "description": "Optional. The thread the work happens in (`thread.{room}.{index}`), in a group room. Omit for a standalone Work." },
+                        "start": { "type": "boolean", "description": "Optional, default true: the first steps start now. false: create it queued, so nothing runs until nubi_start_work." },
                         "steps": steps_schema()
                     },
                     "required": ["name", "steps"]
+                }
+            },
+            {
+                "name": "nubi_start_work",
+                "description": "Start a queued Work (one created with `start: false`): its first steps start and their assignees are told, as if it had just been created. Only the Work's owner or a space owner/admin can. Fails if it already started or is a template.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "room_id": { "type": "string", "description": "The queued Work (Steps room) id" }
+                    },
+                    "required": ["room_id"]
                 }
             },
             {
@@ -2922,6 +2962,8 @@ async fn handle_tool_call(
         }
         "nubi_create_work" | "nubi_create_work_template" | "nubi_create_steps" => {
             let is_template = creates_template(name, args);
+            // A template never runs, so `start` means nothing for it
+            let start = if is_template { true } else { start_arg(args)? };
             let name = args["name"].as_str().ok_or("name required")?;
             let steps = args["steps"].as_array().ok_or("steps must be an array")?;
             // A template doesn't run, so it isn't tracked from a thread
@@ -2936,8 +2978,13 @@ async fn handle_tool_call(
                     parent,
                     &serde_json::Value::Array(steps.clone()),
                     is_template,
+                    start,
                 )
                 .await
+        }
+        "nubi_start_work" => {
+            let room_id = room_id_arg(args)?;
+            client.start_work(room_id).await
         }
         "nubi_complete_step" => {
             let room_id = args["room_id"].as_str().ok_or("room_id required")?;
@@ -4031,12 +4078,62 @@ fn parent_room_arg(args: &Value) -> Option<&str> {
         .filter(|s| !s.trim().is_empty())
 }
 
+/// Whether a new Work starts now (`start`, default true) or waits queued.
+fn start_arg(args: &Value) -> Result<bool, String> {
+    match args.get("start") {
+        None | Some(Value::Null) => Ok(true),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(
+            "start must be true (run now, the default) or false (queue it; start it later with nubi_start_work)"
+                .to_string(),
+        ),
+    }
+}
+
+/// A required room id: a non-empty string.
+fn room_id_arg(args: &Value) -> Result<&str, String> {
+    args.get("room_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "room_id required: the Work (Steps room) id".to_string())
+}
+
+/// What a refused start means, in words an agent can act on, with the
+/// engine's own `{ "error": { "code", "message" } }` kept after it.
+fn start_work_error(status: reqwest::StatusCode, body: &Value) -> String {
+    use reqwest::StatusCode;
+    let reason = match status {
+        StatusCode::CONFLICT => {
+            "this Work is not queued: it already started or is complete, so there is nothing to start"
+        }
+        StatusCode::BAD_REQUEST => {
+            "this is a Work template, which doesn't run: start a Work from it with nubi_start_work_from_template"
+        }
+        StatusCode::FORBIDDEN => {
+            "only the Work's owner or a space owner/admin can start it; being assigned a step is not enough"
+        }
+        StatusCode::NOT_FOUND => "no such Work, or you can't see it",
+        _ => "",
+    };
+    let detail = if body.is_null() || body.as_str() == Some("") {
+        String::new()
+    } else {
+        format!(": {}", body)
+    };
+    if reason.is_empty() {
+        format!("HTTP {}{}", status, detail)
+    } else {
+        format!("{} (HTTP {}{})", reason, status, detail)
+    }
+}
+
 /// The body that creates a workflow, optionally tracked from `parent_room_id`.
 fn create_steps_body(
     name: &str,
     parent_room_id: Option<&str>,
     steps: &Value,
     is_template: bool,
+    start: bool,
 ) -> Value {
     let mut steps_inner = json!({ "steps": steps });
     if let Some(parent) = parent_room_id {
@@ -4044,6 +4141,9 @@ fn create_steps_body(
     }
     if is_template {
         steps_inner["is_template"] = json!(true);
+    } else if !start {
+        // Only sent when queuing, so a default create is the same request as before
+        steps_inner["start"] = json!(false);
     }
     json!({
         "name": name,
@@ -4210,7 +4310,7 @@ mod tests {
     #[test]
     fn a_tracked_workflow_includes_parent_room() {
         let steps = json!([{ "id": "a", "assignees": ["ada"], "description": "Design" }]);
-        let body = create_steps_body("Ship", Some("work-1"), &steps, false);
+        let body = create_steps_body("Ship", Some("work-1"), &steps, false, true);
         assert_eq!(body["room_type"], "steps");
         assert_eq!(body["steps"]["parent_room"], "work-1");
         assert_eq!(body["steps"]["steps"], steps);
@@ -4220,7 +4320,7 @@ mod tests {
     #[test]
     fn a_standalone_workflow_omits_parent_room() {
         let steps = json!([{ "id": "a", "assignees": ["ada"], "description": "Design" }]);
-        let body = create_steps_body("Ship", None, &steps, false);
+        let body = create_steps_body("Ship", None, &steps, false, true);
         assert_eq!(body["room_type"], "steps");
         assert!(body["steps"]["parent_room"].is_null());
         assert_eq!(body["steps"]["steps"], steps);
@@ -4229,10 +4329,71 @@ mod tests {
     #[test]
     fn a_template_workflow_includes_is_template() {
         let steps = json!([{ "id": "a", "assignees": ["ada"], "description": "Design" }]);
-        let body = create_steps_body("Template", None, &steps, true);
+        let body = create_steps_body("Template", None, &steps, true, true);
         assert_eq!(body["room_type"], "steps");
         assert_eq!(body["steps"]["is_template"], true);
         assert_eq!(body["steps"]["steps"], steps);
+    }
+
+    #[test]
+    fn a_queued_work_sends_start_false() {
+        let steps = json!([{ "id": "a", "assignees": ["ada"], "description": "Design" }]);
+        let body = create_steps_body("Ship", None, &steps, false, false);
+        assert_eq!(body["steps"]["start"], false);
+        assert!(body["steps"]["is_template"].is_null());
+    }
+
+    #[test]
+    fn a_default_work_sends_no_start_field() {
+        let steps = json!([{ "id": "a", "assignees": ["ada"], "description": "Design" }]);
+        let body = create_steps_body("Ship", None, &steps, false, true);
+        assert!(body["steps"].get("start").is_none(), "{body}");
+        // A template never runs, so it never carries start
+        let body = create_steps_body("Template", None, &steps, true, false);
+        assert!(body["steps"].get("start").is_none(), "{body}");
+    }
+
+    #[test]
+    fn start_arg_defaults_to_true_and_rejects_non_booleans() {
+        assert_eq!(start_arg(&json!({})), Ok(true));
+        assert_eq!(start_arg(&json!({ "start": null })), Ok(true));
+        assert_eq!(start_arg(&json!({ "start": true })), Ok(true));
+        assert_eq!(start_arg(&json!({ "start": false })), Ok(false));
+        for bad in [json!("false"), json!(0), json!(1), json!([]), json!({})] {
+            assert!(start_arg(&json!({ "start": bad })).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn room_id_arg_needs_a_non_empty_string() {
+        assert_eq!(room_id_arg(&json!({ "room_id": "w1" })), Ok("w1"));
+        for bad in [
+            json!({}),
+            json!({ "room_id": "" }),
+            json!({ "room_id": "  " }),
+            json!({ "room_id": 7 }),
+            json!({ "room_id": null }),
+        ] {
+            assert!(room_id_arg(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_refused_start_says_why() {
+        use reqwest::StatusCode;
+        let body = |code: &str| json!({ "error": { "code": code, "message": "m" } });
+        let conflict = start_work_error(StatusCode::CONFLICT, &body("not_queued"));
+        assert!(conflict.contains("not queued"), "{conflict}");
+        assert!(conflict.contains("not_queued"), "{conflict}");
+        let template = start_work_error(StatusCode::BAD_REQUEST, &body("bad_request"));
+        assert!(
+            template.contains("nubi_start_work_from_template"),
+            "{template}"
+        );
+        let forbidden = start_work_error(StatusCode::FORBIDDEN, &body("forbidden"));
+        assert!(forbidden.contains("owner"), "{forbidden}");
+        let other = start_work_error(StatusCode::INTERNAL_SERVER_ERROR, &json!("boom"));
+        assert!(other.starts_with("HTTP 500"), "{other}");
     }
 
     #[test]
@@ -4318,6 +4479,15 @@ mod tests {
         assert_eq!(
             complete["inputSchema"]["required"],
             json!(["room_id", "step_id", "evidence"])
+        );
+        assert_eq!(
+            create["inputSchema"]["properties"]["start"]["type"],
+            "boolean"
+        );
+        assert!(template["inputSchema"]["properties"]["start"].is_null());
+        assert_eq!(
+            find("nubi_start_work")["inputSchema"]["required"],
+            json!(["room_id"])
         );
         let promote = find("nubi_start_work_from_template");
         assert!(tools.iter().all(|t| t["name"] != "nubi_promote_workflow"));
@@ -4827,6 +4997,135 @@ mod tests {
             subscribe: None,
         }));
         (NubiClient::new(config), sent)
+    }
+
+    /// A fake engine for Work creation and start: records each body and
+    /// answers `/start` with `start_status`.
+    async fn spawn_work_engine(start_status: u16) -> (NubiClient, SentBodies) {
+        let sent: SentBodies = Arc::new(Mutex::new(Vec::new()));
+        let app = axum::Router::new()
+            .route(
+                "/v1/spaces/{space}/rooms",
+                axum::routing::post(
+                    |State(sent): State<SentBodies>, axum::Json(body): axum::Json<Value>| async move {
+                        sent.lock().await.push(body);
+                        axum::Json(json!({ "id": "w1", "name": "Ship", "kind": { "steps": [] } }))
+                    },
+                ),
+            )
+            .route(
+                "/v1/spaces/{space}/rooms/{room}/start",
+                axum::routing::post(
+                    move |State(sent): State<SentBodies>,
+                          axum::extract::Path((space, room)): axum::extract::Path<(String, String)>| async move {
+                        sent.lock().await.push(json!({ "space": space, "room": room }));
+                        let status = axum::http::StatusCode::from_u16(start_status).unwrap();
+                        let body = if status.is_success() {
+                            json!({ "id": room, "name": "Ship", "kind": { "steps": [{ "id": "a" }] } })
+                        } else {
+                            json!({ "error": { "code": "not_queued", "message": "already started" } })
+                        };
+                        (status, axum::Json(body))
+                    },
+                ),
+            )
+            .with_state(sent.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let config = Arc::new(RwLock::new(Config {
+            base_url: format!("http://{}", addr),
+            app_url: None,
+            token: "t".into(),
+            space_id: "s".into(),
+            agent_id: Some("me".into()),
+            token_file: None,
+            subscribe: None,
+        }));
+        (NubiClient::new(config), sent)
+    }
+
+    async fn call_work_tool(client: &NubiClient, tool: &str, args: Value) -> Result<Value, String> {
+        let config = client.config.clone();
+        let subs: Subscriptions = Arc::default();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        handle_tool_call(client, tool, &args, &config, &subs, &tx, None).await
+    }
+
+    #[tokio::test]
+    async fn create_work_with_start_false_is_sent_queued() {
+        let (client, sent) = spawn_work_engine(200).await;
+        let steps = json!([{ "id": "a", "assignees": ["ada"], "description": "Design" }]);
+        let out = call_work_tool(
+            &client,
+            "nubi_create_work",
+            json!({ "name": "Ship", "steps": steps, "start": false }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["queued"], true);
+        assert_eq!(sent.lock().await[0]["steps"]["start"], false);
+
+        let out = call_work_tool(
+            &client,
+            "nubi_create_work",
+            json!({ "name": "Ship", "steps": steps }),
+        )
+        .await
+        .unwrap();
+        assert!(out.get("queued").is_none(), "{out}");
+        assert!(sent.lock().await[1]["steps"].get("start").is_none());
+    }
+
+    #[tokio::test]
+    async fn create_work_with_a_non_boolean_start_is_refused_before_sending() {
+        let (client, sent) = spawn_work_engine(200).await;
+        let steps = json!([{ "id": "a", "assignees": ["ada"], "description": "Design" }]);
+        let err = call_work_tool(
+            &client,
+            "nubi_create_work",
+            json!({ "name": "Ship", "steps": steps, "start": "no" }),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("start must be"), "{err}");
+        assert!(sent.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn start_work_posts_to_the_room_start_endpoint() {
+        let (client, sent) = spawn_work_engine(200).await;
+        let out = call_work_tool(&client, "nubi_start_work", json!({ "room_id": "w 1" }))
+            .await
+            .unwrap();
+        assert_eq!(out["started"], true);
+        assert_eq!(out["room_id"], "w 1");
+        assert_eq!(out["steps"], json!([{ "id": "a" }]));
+        assert_eq!(sent.lock().await[0], json!({ "space": "s", "room": "w 1" }));
+    }
+
+    #[tokio::test]
+    async fn start_work_explains_a_refusal() {
+        let (client, _sent) = spawn_work_engine(409).await;
+        let err = call_work_tool(&client, "nubi_start_work", json!({ "room_id": "w1" }))
+            .await
+            .unwrap_err();
+        assert!(err.contains("not queued"), "{err}");
+        assert!(err.contains("HTTP 409"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn start_work_without_a_room_id_is_refused_before_sending() {
+        let (client, sent) = spawn_work_engine(200).await;
+        for args in [json!({}), json!({ "room_id": "" }), json!({ "room_id": 3 })] {
+            let err = call_work_tool(&client, "nubi_start_work", args)
+                .await
+                .unwrap_err();
+            assert!(err.contains("room_id required"), "{err}");
+        }
+        assert!(sent.lock().await.is_empty());
     }
 
     #[tokio::test]
