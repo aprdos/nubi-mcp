@@ -1203,9 +1203,10 @@ impl NubiClient {
         room_ids: Option<Vec<String>>,
         limit: u64,
         cursor: SearchCursor,
+        filter: SearchFilter,
     ) -> Result<Value, String> {
         let path = format!("/v1/spaces/{}/search", self.space_id().await);
-        let body = search_body(query, room_ids, limit, cursor)?;
+        let body = search_body(query, room_ids, limit, cursor, filter)?;
         self.request(reqwest::Method::POST, &path, Some(body)).await
     }
 
@@ -2540,14 +2541,16 @@ fn tools_list_full() -> Value {
             },
             {
                 "name": "nubi_search",
-                "description": "Find messages across rooms instead of scrolling through history. Every word must match; words are matched by their stem and as prefixes, so \"deploy\" also finds \"deployed\" and \"deployment\", and case does not matter. Use a few distinctive words, not a sentence. Returns {results: [{room, room_name, index, from, at, text}], has_more, next_cursor}, newest first. To read around a hit, call nubi_read_history on that room with before_index set to the hit's index + 1. When has_more is true, call again with the same query and cursor=next_cursor.",
+                "description": "Find messages and docs across rooms instead of scrolling through history. Results come most relevant first. Words are matched by their stem and as prefixes, so \"deploy\" also finds \"deployed\" and \"deployment\", and case does not matter; a natural sentence works too, since common words like \"how\" or \"gimana\" are ignored, and when no message holds every word you get those holding most of them. To search knowledge (specs, plans, notes), pass kinds: [\"doc\"]. Returns {results: [{room, room_name, room_kind, index, from, at, text}], has_more, next_cursor}. To read around a hit, call nubi_read_history on that room with before_index set to the hit's index + 1. When has_more is true, call again with the same query and cursor=next_cursor.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "query": { "type": "string", "description": "Words to find. All must match." },
+                        "query": { "type": "string", "description": "Words or a sentence to find." },
                         "room_ids": { "type": "array", "items": { "type": "string" }, "description": "Only these rooms, one or several. Omit to search every room you can read." },
+                        "kinds": { "type": "array", "items": { "type": "string" }, "description": "Only rooms of these kinds, e.g. [\"doc\"] for knowledge, or dm, group, thread, steps, knowledge_base. Omit for every kind." },
+                        "order": { "type": "string", "enum": ["relevance", "recent"], "description": "relevance (default): best match first. recent: newest first." },
                         "limit": { "type": "number", "description": "Hits per page (default 20, at most 100)." },
-                        "cursor": { "type": "string", "description": "next_cursor from the previous result, to get the next page. Keep the query and rooms the same." }
+                        "cursor": { "type": "string", "description": "next_cursor from the previous result, to get the next page. Keep the query, rooms, kinds and order the same." }
                     },
                     "required": ["query"]
                 }
@@ -3099,13 +3102,16 @@ async fn handle_tool_call(
                 Some(c) => SearchCursor::parse(c)?,
                 None => SearchCursor::default(),
             };
-            let result = client.search(query, room_ids, limit, cursor).await?;
+            let filter = SearchFilter::from_args(args)?;
+            let result = client
+                .search(query, room_ids, limit, cursor, filter)
+                .await?;
             let names = if result["results"].as_array().is_some_and(|r| !r.is_empty()) {
                 client.room_names().await
             } else {
                 HashMap::new()
             };
-            Ok(compact_search(result, cursor, &names))
+            Ok(compact_search(result, &names))
         }
         "nubi_list_agents" => client.list_agents().await,
         "nubi_list_works" | "nubi_get_agent_workflows" => {
@@ -4214,16 +4220,19 @@ const SEARCH_MAX_LIMIT: u64 = 100;
 /// The engine takes at most this many terms; words past it go into the last.
 const SEARCH_MAX_TERMS: usize = 10;
 
-/// Where a search page starts. The engine searches rooms in batches
-/// (`rooms_offset`) and pages hits within a batch (`offset`); the model sees
-/// both as one opaque `cursor`.
+/// Search orders the engine knows.
+const SEARCH_ORDERS: [&str; 2] = ["relevance", "recent"];
+
+/// Where a search page starts: the engine's `offset` into its ranked,
+/// deduplicated hits, shown to the model as an opaque `cursor`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct SearchCursor {
-    rooms_offset: u64,
     offset: u64,
 }
 
 impl SearchCursor {
+    /// Takes `"40"`, and also the older `"rooms_offset:offset"` form (`"0:40"`)
+    /// from before the engine searched every room at once, keeping the offset.
     fn parse(s: &str) -> Result<Self, String> {
         let bad = || {
             format!(
@@ -4231,37 +4240,80 @@ impl SearchCursor {
                 s
             )
         };
-        let (rooms, hits) = s.trim().split_once(':').ok_or_else(bad)?;
+        let s = s.trim();
+        let hits = match s.split_once(':') {
+            Some((rooms, hits)) => {
+                rooms.parse::<u64>().map_err(|_| bad())?;
+                hits
+            }
+            None => s,
+        };
         Ok(Self {
-            rooms_offset: rooms.parse().map_err(|_| bad())?,
             offset: hits.parse().map_err(|_| bad())?,
         })
     }
 
     fn encode(self) -> String {
-        format!("{}:{}", self.rooms_offset, self.offset)
+        self.offset.to_string()
     }
 
-    /// The page after one the engine answered from this cursor, if any: the
-    /// next hits of the same room batch first, then the next room batch.
-    fn next(self, response: &Value) -> Option<Self> {
-        if let Some(offset) = response["next_offset"].as_u64() {
-            return Some(Self { offset, ..self });
-        }
-        let searched = response["rooms_searched"].as_array().map_or(0, Vec::len) as u64;
-        (response["rooms_remaining"].as_u64().unwrap_or(0) > 0 && searched > 0).then_some(Self {
-            rooms_offset: self.rooms_offset + searched,
-            offset: 0,
-        })
+    /// The page after one the engine answered from this cursor, if any.
+    fn next(response: &Value) -> Option<Self> {
+        response["next_offset"]
+            .as_u64()
+            .map(|offset| Self { offset })
     }
 }
 
-/// The engine's search request for `query`: one term per word, AND-ed.
+/// The optional `kinds` and `order` of a search, checked for shape here so a
+/// malformed call gets a clear tool error instead of an engine 400. Kind
+/// names are passed on as given; the engine rejects unknown ones.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct SearchFilter {
+    kinds: Option<Vec<String>>,
+    order: Option<String>,
+}
+
+impl SearchFilter {
+    fn from_args(args: &Value) -> Result<Self, String> {
+        let kinds = match args.get("kinds") {
+            None | Some(Value::Null) => None,
+            Some(Value::Array(items)) => {
+                let kinds = items
+                    .iter()
+                    .map(|k| k.as_str().map(str::trim).filter(|k| !k.is_empty()))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or("kinds must be an array of room kind names, e.g. [\"doc\"]")?;
+                if kinds.is_empty() {
+                    return Err("kinds cannot be empty: omit it to search every kind".into());
+                }
+                Some(kinds.into_iter().map(String::from).collect())
+            }
+            Some(_) => {
+                return Err("kinds must be an array of room kind names, e.g. [\"doc\"]".into())
+            }
+        };
+        let order = match args.get("order") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(o)) if SEARCH_ORDERS.contains(&o.as_str()) => Some(o.clone()),
+            Some(other) => {
+                return Err(format!(
+                    "invalid order {}: use \"relevance\" or \"recent\"",
+                    other
+                ))
+            }
+        };
+        Ok(Self { kinds, order })
+    }
+}
+
+/// The engine's search request for `query`: one term per word.
 fn search_body(
     query: &str,
     room_ids: Option<Vec<String>>,
     limit: u64,
     cursor: SearchCursor,
+    filter: SearchFilter,
 ) -> Result<Value, String> {
     let words: Vec<&str> = query.split_whitespace().collect();
     if words.is_empty() {
@@ -4281,19 +4333,24 @@ fn search_body(
     let mut body = json!({
         "terms": terms,
         "limit": limit,
-        "rooms_offset": cursor.rooms_offset,
         "offset": cursor.offset,
     });
     if let Some(ids) = room_ids.filter(|ids| !ids.is_empty()) {
         body["room_ids"] = json!(ids);
     }
+    if let Some(kinds) = filter.kinds {
+        body["kinds"] = json!(kinds);
+    }
+    if let Some(order) = filter.order {
+        body["order"] = json!(order);
+    }
     Ok(body)
 }
 
-/// What the model reads from a search: each hit as `{room, room_name, index,
-/// from, at, text}`, and `next_cursor` while there is more. `index` is the
+/// What the model reads from a search: each hit as `{room, room_name,
+/// room_kind, index, from, at, text}`, and `next_cursor` while there is more. `index` is the
 /// message's index in `room`, ready for `nubi_poll` or `nubi_create_thread`.
-fn compact_search(v: Value, cursor: SearchCursor, names: &HashMap<String, String>) -> Value {
+fn compact_search(v: Value, names: &HashMap<String, String>) -> Value {
     let Some(hits) = v["results"].as_array() else {
         return v;
     };
@@ -4305,6 +4362,9 @@ fn compact_search(v: Value, cursor: SearchCursor, names: &HashMap<String, String
             if let Some(name) = h["room_id"].as_str().and_then(|id| names.get(id)) {
                 m.insert("room_name".into(), json!(name));
             }
+            if let Some(kind) = h["room_kind"].as_str() {
+                m.insert("room_kind".into(), json!(kind));
+            }
             m.insert("index".into(), h["global_index"].clone());
             m.insert("from".into(), h["sender"].clone());
             if let Some(at) = h["timestamp"].as_str() {
@@ -4315,7 +4375,7 @@ fn compact_search(v: Value, cursor: SearchCursor, names: &HashMap<String, String
         })
         .collect();
 
-    let next = cursor.next(&v);
+    let next = SearchCursor::next(&v);
     let mut out = json!({ "results": results, "has_more": next.is_some() });
     if let Some(next) = next {
         out["next_cursor"] = json!(next.encode());
@@ -4886,12 +4946,10 @@ mod tests {
 
     #[test]
     fn a_search_cursor_round_trips_and_rejects_anything_else() {
-        let c = SearchCursor {
-            rooms_offset: 200,
-            offset: 40,
-        };
+        let c = SearchCursor { offset: 40 };
+        assert_eq!(c.encode(), "40");
         assert_eq!(SearchCursor::parse(&c.encode()), Ok(c));
-        for bad in ["", "abc", "1", "1:x", "-1:0", "eyJ0IjoxfQ=="] {
+        for bad in ["", "abc", "1:x", "-1:0", "1:2:3", "-5", "eyJ0IjoxfQ=="] {
             assert!(
                 SearchCursor::parse(bad).is_err(),
                 "{bad:?} should be rejected"
@@ -4900,27 +4958,91 @@ mod tests {
     }
 
     #[test]
+    fn an_old_two_part_search_cursor_keeps_its_offset() {
+        assert_eq!(
+            SearchCursor::parse("200:40"),
+            Ok(SearchCursor { offset: 40 })
+        );
+        assert_eq!(
+            SearchCursor::parse(" 0:20 "),
+            Ok(SearchCursor { offset: 20 })
+        );
+    }
+
+    #[test]
     fn a_search_sends_the_engines_paging_fields_not_a_cursor() {
-        let cursor = SearchCursor {
-            rooms_offset: 200,
-            offset: 40,
-        };
-        let body = search_body("deploy  failed", Some(vec!["r1".into()]), 20, cursor).unwrap();
+        let cursor = SearchCursor { offset: 40 };
+        let body = search_body(
+            "deploy  failed",
+            Some(vec!["r1".into()]),
+            20,
+            cursor,
+            SearchFilter::default(),
+        )
+        .unwrap();
         assert_eq!(
             body,
             json!({
                 "terms": ["deploy", "failed"],
                 "limit": 20,
-                "rooms_offset": 200,
                 "offset": 40,
                 "room_ids": ["r1"],
             })
         );
-        assert!(search_body("   ", None, 20, cursor).is_err());
-        assert!(search_body("x", Some(vec![]), 20, cursor)
-            .unwrap()
-            .get("room_ids")
-            .is_none());
+        assert!(search_body("   ", None, 20, cursor, SearchFilter::default()).is_err());
+        assert!(
+            search_body("x", Some(vec![]), 20, cursor, SearchFilter::default())
+                .unwrap()
+                .get("room_ids")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn search_kinds_and_order_go_to_the_engine_as_given() {
+        let args = json!({"query": "x", "kinds": ["doc", "knowledge_base"], "order": "recent"});
+        let filter = SearchFilter::from_args(&args).unwrap();
+        let body = search_body("x", None, 20, SearchCursor::default(), filter).unwrap();
+        assert_eq!(body["kinds"], json!(["doc", "knowledge_base"]));
+        assert_eq!(body["order"], "recent");
+
+        let filter =
+            SearchFilter::from_args(&json!({"order": "relevance", "kinds": null})).unwrap();
+        let body = search_body("x", None, 20, SearchCursor::default(), filter).unwrap();
+        assert_eq!(body["order"], "relevance");
+        assert!(body.get("kinds").is_none());
+
+        // Left out, the engine picks its defaults.
+        let filter = SearchFilter::from_args(&json!({"query": "x"})).unwrap();
+        assert_eq!(filter, SearchFilter::default());
+        let body = search_body("x", None, 20, SearchCursor::default(), filter).unwrap();
+        assert!(body.get("kinds").is_none() && body.get("order").is_none());
+    }
+
+    #[test]
+    fn search_kinds_must_be_a_non_empty_array_of_names() {
+        for bad in [
+            json!({"kinds": "doc"}),
+            json!({"kinds": {"doc": true}}),
+            json!({"kinds": ["doc", 3]}),
+            json!({"kinds": [""]}),
+            json!({"kinds": []}),
+        ] {
+            let err = SearchFilter::from_args(&bad).unwrap_err();
+            assert!(err.contains("kinds"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn search_order_must_be_relevance_or_recent() {
+        for bad in [
+            json!({"order": "newest"}),
+            json!({"order": 1}),
+            json!({"order": ""}),
+        ] {
+            let err = SearchFilter::from_args(&bad).unwrap_err();
+            assert!(err.contains("relevance"), "{bad}: {err}");
+        }
     }
 
     #[test]
@@ -4929,7 +5051,14 @@ mod tests {
             .map(|i| format!("w{i}"))
             .collect::<Vec<_>>()
             .join(" ");
-        let body = search_body(&query, None, 20, SearchCursor::default()).unwrap();
+        let body = search_body(
+            &query,
+            None,
+            20,
+            SearchCursor::default(),
+            SearchFilter::default(),
+        )
+        .unwrap();
         let terms = body["terms"].as_array().unwrap();
         assert_eq!(terms.len(), SEARCH_MAX_TERMS);
         assert_eq!(terms[9], "w10 w11 w12 w13");
@@ -4938,82 +5067,85 @@ mod tests {
             .map(|i| format!("w{i}"))
             .collect::<Vec<_>>()
             .join(" ");
-        let body = search_body(&exact, None, 20, SearchCursor::default()).unwrap();
+        let body = search_body(
+            &exact,
+            None,
+            20,
+            SearchCursor::default(),
+            SearchFilter::default(),
+        )
+        .unwrap();
         assert_eq!(body["terms"].as_array().unwrap().len(), 10);
         assert_eq!(body["terms"][9], "w10");
     }
 
     #[test]
-    fn search_pages_through_hits_then_through_room_batches() {
-        let start = SearchCursor {
-            rooms_offset: 0,
-            offset: 0,
-        };
-        // More hits in this batch: same rooms, next offset.
-        let more_hits = json!({"results": [{}], "next_offset": 20, "rooms_searched": ["a", "b"], "rooms_remaining": 5});
-        assert_eq!(
-            start.next(&more_hits),
-            Some(SearchCursor {
-                rooms_offset: 0,
-                offset: 20
-            })
-        );
-        // Batch done, rooms left: next batch from its first hit.
-        let at = SearchCursor {
-            rooms_offset: 0,
-            offset: 20,
-        };
-        let batch_done = json!({"results": [{}], "next_offset": null, "rooms_searched": ["a", "b"], "rooms_remaining": 5});
-        assert_eq!(
-            at.next(&batch_done),
-            Some(SearchCursor {
-                rooms_offset: 2,
-                offset: 0
-            })
-        );
-        // Nothing left.
-        let done = json!({"results": [], "next_offset": null, "rooms_searched": ["a"], "rooms_remaining": 0});
-        assert_eq!(at.next(&done), None);
+    fn search_pages_by_next_offset_only() {
+        let more =
+            json!({"results": [{}], "next_offset": 20, "rooms_searched": [], "rooms_remaining": 0});
+        assert_eq!(SearchCursor::next(&more), Some(SearchCursor { offset: 20 }));
+        // Room batches are gone: a leftover rooms_remaining no longer pages.
+        let done = json!({"results": [{}], "next_offset": null, "rooms_searched": ["a"], "rooms_remaining": 5});
+        assert_eq!(SearchCursor::next(&done), None);
     }
 
     #[test]
     fn search_hits_keep_what_the_model_reads() {
         let engine = json!({
             "results": [
-                {"room_id": "r1", "global_index": 7, "sender": "ana", "text": "deploy failed", "timestamp": "2026-11-03T08:47:02.123+00:00"},
-                {"room_id": "t9", "global_index": 2, "sender": "bo", "text": "retrying", "timestamp": "2026-11-03T09:00:00+07:00"}
+                {"room_id": "r1", "room_kind": "doc", "score": 7.5, "global_index": 7, "sender": "ana", "text": "deploy failed", "timestamp": "2026-11-03T08:47:02.123+00:00"},
+                {"room_id": "t9", "room_kind": "thread", "score": 1.2, "global_index": 2, "sender": "bo", "text": "retrying", "timestamp": "2026-11-03T09:00:00+07:00"},
+                {"room_id": "g1", "global_index": 3, "sender": "cy", "text": "older engine", "timestamp": "2026-11-03T09:00:00Z"}
             ],
             "has_more": true,
-            "next_offset": 2,
-            "rooms_searched": ["r1", "t9"],
+            "next_offset": 3,
+            "match": "all",
+            "order": "relevance",
+            "rooms_searched": [],
             "rooms_remaining": 0
         });
         let names = HashMap::from([("r1".to_string(), "ops".to_string())]);
-        let out = compact_search(engine, SearchCursor::default(), &names);
+        let out = compact_search(engine, &names);
         assert_eq!(
             out,
             json!({
                 "results": [
-                    {"room": "r1", "room_name": "ops", "index": 7, "from": "ana", "at": "2026-11-03T08:47:02Z", "text": "deploy failed"},
-                    {"room": "t9", "index": 2, "from": "bo", "at": "2026-11-03T09:00:00+07:00", "text": "retrying"}
+                    {"room": "r1", "room_name": "ops", "room_kind": "doc", "index": 7, "from": "ana", "at": "2026-11-03T08:47:02Z", "text": "deploy failed"},
+                    {"room": "t9", "room_kind": "thread", "index": 2, "from": "bo", "at": "2026-11-03T09:00:00+07:00", "text": "retrying"},
+                    {"room": "g1", "index": 3, "from": "cy", "at": "2026-11-03T09:00:00Z", "text": "older engine"}
                 ],
                 "has_more": true,
-                "next_cursor": "0:2"
+                "next_cursor": "3"
             })
         );
         // The last page says so and offers no cursor.
         let last = compact_search(
             json!({"results": [], "has_more": false, "next_offset": null, "rooms_searched": [], "rooms_remaining": 0}),
-            SearchCursor::default(),
             &names,
         );
         assert_eq!(last, json!({"results": [], "has_more": false}));
         // An error body is passed through.
         let err = json!({"error": "search is not enabled"});
-        assert_eq!(
-            compact_search(err.clone(), SearchCursor::default(), &names),
-            err
-        );
+        assert_eq!(compact_search(err.clone(), &names), err);
+    }
+
+    #[test]
+    fn search_tool_offers_kinds_and_order() {
+        let tools = tools_list_full();
+        let search = tools["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "nubi_search")
+            .unwrap()
+            .clone();
+        let props = &search["inputSchema"]["properties"];
+        assert_eq!(props["kinds"]["type"], "array");
+        assert_eq!(props["order"]["enum"], json!(["relevance", "recent"]));
+        assert!(search["description"]
+            .as_str()
+            .unwrap()
+            .contains("kinds: [\"doc\"]"));
     }
 
     use axum::routing::get;
@@ -5587,6 +5719,7 @@ mod tests {
                 Some(vec!["room-1".into(), "room-2".into()]),
                 25,
                 SearchCursor::default(),
+                SearchFilter::default(),
             )
             .await
             .unwrap();
@@ -5596,7 +5729,7 @@ mod tests {
         assert_eq!(req["room_ids"], json!(["room-1", "room-2"]));
         assert_eq!(req["limit"], json!(25));
         assert!(req.get("cursor").is_none());
-        assert_eq!(req["rooms_offset"], 0);
+        assert!(req.get("rooms_offset").is_none());
         assert_eq!(req["offset"], 0);
 
         assert_eq!(result["results"][0]["room_id"], "room-1");
@@ -5607,7 +5740,13 @@ mod tests {
     async fn search_omits_room_ids_when_none() {
         let (client, requests) = spawn_search_sink().await;
         client
-            .search("keyword", None, 20, SearchCursor::default())
+            .search(
+                "keyword",
+                None,
+                20,
+                SearchCursor::default(),
+                SearchFilter::default(),
+            )
             .await
             .unwrap();
 
@@ -5620,11 +5759,18 @@ mod tests {
     async fn search_pages_with_the_engines_offsets() {
         let (client, requests) = spawn_search_sink().await;
         let cursor = SearchCursor::parse("200:40").unwrap();
-        client.search("query", None, 20, cursor).await.unwrap();
+        let filter =
+            SearchFilter::from_args(&json!({"kinds": ["doc"], "order": "relevance"})).unwrap();
+        client
+            .search("query", None, 20, cursor, filter)
+            .await
+            .unwrap();
 
         let req = &requests.lock().await[0];
-        assert_eq!(req["rooms_offset"], 200);
+        assert!(req.get("rooms_offset").is_none());
         assert_eq!(req["offset"], 40);
+        assert_eq!(req["kinds"], json!(["doc"]));
+        assert_eq!(req["order"], "relevance");
         assert!(req.get("cursor").is_none());
     }
 
