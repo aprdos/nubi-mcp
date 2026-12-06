@@ -3098,10 +3098,10 @@ async fn handle_tool_call(
                 .as_u64()
                 .unwrap_or(SEARCH_DEFAULT_LIMIT)
                 .clamp(1, SEARCH_MAX_LIMIT);
-            let cursor = match args["cursor"].as_str() {
-                Some(c) => SearchCursor::parse(c)?,
-                None => SearchCursor::default(),
-            };
+            let cursor = SearchCursor::from_arg(&args["cursor"])?;
+            if cursor.offset >= SEARCH_MAX_WINDOW {
+                return Ok(json!({ "results": [], "has_more": false }));
+            }
             let filter = SearchFilter::from_args(args)?;
             let result = client
                 .search(query, room_ids, limit, cursor, filter)
@@ -4217,6 +4217,9 @@ fn complete_step_body(room_id: &str, evidence: &Value) -> Result<Value, String> 
 const SEARCH_DEFAULT_LIMIT: u64 = 20;
 /// The engine's own ceiling.
 const SEARCH_MAX_LIMIT: u64 = 100;
+/// The engine serves only the first this many deduplicated hits:
+/// `offset + limit` above it is a 400.
+const SEARCH_MAX_WINDOW: u64 = 500;
 /// The engine takes at most this many terms; words past it go into the last.
 const SEARCH_MAX_TERMS: usize = 10;
 
@@ -4253,17 +4256,33 @@ impl SearchCursor {
         })
     }
 
+    /// The tool's `cursor` argument: absent or null is the first page; the
+    /// offset is taken as a string or, since it looks like one, a number.
+    fn from_arg(v: &Value) -> Result<Self, String> {
+        match v {
+            Value::Null => Ok(Self::default()),
+            Value::String(s) => Self::parse(s),
+            _ => v.as_u64().map(|offset| Self { offset }).ok_or_else(|| {
+                format!(
+                    "invalid cursor {}: pass next_cursor from the previous nubi_search result unchanged",
+                    v
+                )
+            }),
+        }
+    }
+
     fn encode(self) -> String {
         self.offset.to_string()
     }
 
     /// The page after one the engine answered from this cursor, if any. An
     /// offset that does not move forward ends paging, so a faulty engine
-    /// answer can't send the model round the same page forever.
+    /// answer can't send the model round the same page forever; nor does one
+    /// at the engine's window, which it would refuse.
     fn next(self, response: &Value) -> Option<Self> {
         response["next_offset"]
             .as_u64()
-            .filter(|&offset| offset > self.offset)
+            .filter(|&offset| offset > self.offset && offset < SEARCH_MAX_WINDOW)
             .map(|offset| Self { offset })
     }
 }
@@ -4333,9 +4352,18 @@ fn search_body(
         terms.push(words[SEARCH_MAX_TERMS - 1..].join(" "));
     }
 
+    // The engine refuses offset + limit past its window: shrink the last page.
+    let Some(room) = SEARCH_MAX_WINDOW
+        .checked_sub(cursor.offset)
+        .filter(|&n| n > 0)
+    else {
+        return Err(format!(
+            "no more results: search pages stop at {SEARCH_MAX_WINDOW} hits"
+        ));
+    };
     let mut body = json!({
         "terms": terms,
-        "limit": limit,
+        "limit": limit.min(room),
         "offset": cursor.offset,
     });
     if let Some(ids) = room_ids.filter(|ids| !ids.is_empty()) {
@@ -4970,6 +4998,40 @@ mod tests {
             SearchCursor::parse(" 0:20 "),
             Ok(SearchCursor { offset: 20 })
         );
+    }
+
+    #[test]
+    fn a_search_cursor_may_come_back_as_a_number() {
+        assert_eq!(
+            SearchCursor::from_arg(&Value::Null),
+            Ok(SearchCursor::default())
+        );
+        assert_eq!(
+            SearchCursor::from_arg(&json!("40")),
+            Ok(SearchCursor { offset: 40 })
+        );
+        assert_eq!(
+            SearchCursor::from_arg(&json!(40)),
+            Ok(SearchCursor { offset: 40 })
+        );
+        for bad in [json!(true), json!(-1), json!(4.5), json!({}), json!(["40"])] {
+            assert!(SearchCursor::from_arg(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn search_pages_stop_at_the_engines_window() {
+        let at = |offset| SearchCursor { offset };
+        let body = search_body("x", None, 100, at(490), SearchFilter::default()).unwrap();
+        assert_eq!(body["limit"], 10);
+        assert_eq!(body["offset"], 490);
+        let body = search_body("x", None, 20, at(480), SearchFilter::default()).unwrap();
+        assert_eq!(body["limit"], 20);
+        assert!(search_body("x", None, 20, at(500), SearchFilter::default()).is_err());
+        assert!(search_body("x", None, 20, at(900), SearchFilter::default()).is_err());
+        // No cursor is offered into a window the engine would refuse.
+        assert_eq!(at(480).next(&json!({"next_offset": 500})), None);
+        assert_eq!(at(460).next(&json!({"next_offset": 480})), Some(at(480)));
     }
 
     #[test]
@@ -5967,6 +6029,18 @@ mod tests {
         let subs: Subscriptions = Arc::default();
         let (tx, _rx) = mpsc::unbounded_channel();
         call_tool(client, name, &args, config, &subs, &tx).await
+    }
+
+    #[tokio::test]
+    async fn a_search_cursor_past_the_window_ends_without_asking_the_engine() {
+        // Nothing listens here: any engine call would fail the test.
+        let (client, config) = stdio_client("http://127.0.0.1:1");
+        let args = json!({"query": "deploy", "cursor": "500"});
+        let out = call(&client, &config, "nubi_search", args).await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&out).unwrap(),
+            json!({"results": [], "has_more": false})
+        );
     }
 
     /// Calls a tool and returns the tool's own text: the last content block,
