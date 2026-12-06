@@ -3111,7 +3111,7 @@ async fn handle_tool_call(
             } else {
                 HashMap::new()
             };
-            Ok(compact_search(result, &names))
+            Ok(compact_search(result, cursor, &names))
         }
         "nubi_list_agents" => client.list_agents().await,
         "nubi_list_works" | "nubi_get_agent_workflows" => {
@@ -4257,10 +4257,13 @@ impl SearchCursor {
         self.offset.to_string()
     }
 
-    /// The page after one the engine answered from this cursor, if any.
-    fn next(response: &Value) -> Option<Self> {
+    /// The page after one the engine answered from this cursor, if any. An
+    /// offset that does not move forward ends paging, so a faulty engine
+    /// answer can't send the model round the same page forever.
+    fn next(self, response: &Value) -> Option<Self> {
         response["next_offset"]
             .as_u64()
+            .filter(|&offset| offset > self.offset)
             .map(|offset| Self { offset })
     }
 }
@@ -4350,7 +4353,7 @@ fn search_body(
 /// What the model reads from a search: each hit as `{room, room_name,
 /// room_kind, index, from, at, text}`, and `next_cursor` while there is more. `index` is the
 /// message's index in `room`, ready for `nubi_poll` or `nubi_create_thread`.
-fn compact_search(v: Value, names: &HashMap<String, String>) -> Value {
+fn compact_search(v: Value, cursor: SearchCursor, names: &HashMap<String, String>) -> Value {
     let Some(hits) = v["results"].as_array() else {
         return v;
     };
@@ -4375,7 +4378,7 @@ fn compact_search(v: Value, names: &HashMap<String, String>) -> Value {
         })
         .collect();
 
-    let next = SearchCursor::next(&v);
+    let next = cursor.next(&v);
     let mut out = json!({ "results": results, "has_more": next.is_some() });
     if let Some(next) = next {
         out["next_cursor"] = json!(next.encode());
@@ -5083,10 +5086,14 @@ mod tests {
     fn search_pages_by_next_offset_only() {
         let more =
             json!({"results": [{}], "next_offset": 20, "rooms_searched": [], "rooms_remaining": 0});
-        assert_eq!(SearchCursor::next(&more), Some(SearchCursor { offset: 20 }));
+        let start = SearchCursor::default();
+        assert_eq!(start.next(&more), Some(SearchCursor { offset: 20 }));
+        // An offset that doesn't move forward ends paging instead of looping.
+        assert_eq!(SearchCursor { offset: 20 }.next(&more), None);
+        assert_eq!(start.next(&json!({"next_offset": 0})), None);
         // Room batches are gone: a leftover rooms_remaining no longer pages.
         let done = json!({"results": [{}], "next_offset": null, "rooms_searched": ["a"], "rooms_remaining": 5});
-        assert_eq!(SearchCursor::next(&done), None);
+        assert_eq!(start.next(&done), None);
     }
 
     #[test]
@@ -5105,7 +5112,7 @@ mod tests {
             "rooms_remaining": 0
         });
         let names = HashMap::from([("r1".to_string(), "ops".to_string())]);
-        let out = compact_search(engine, &names);
+        let out = compact_search(engine, SearchCursor::default(), &names);
         assert_eq!(
             out,
             json!({
@@ -5121,12 +5128,16 @@ mod tests {
         // The last page says so and offers no cursor.
         let last = compact_search(
             json!({"results": [], "has_more": false, "next_offset": null, "rooms_searched": [], "rooms_remaining": 0}),
+            SearchCursor::default(),
             &names,
         );
         assert_eq!(last, json!({"results": [], "has_more": false}));
         // An error body is passed through.
         let err = json!({"error": "search is not enabled"});
-        assert_eq!(compact_search(err.clone(), &names), err);
+        assert_eq!(
+            compact_search(err.clone(), SearchCursor::default(), &names),
+            err
+        );
     }
 
     #[test]
