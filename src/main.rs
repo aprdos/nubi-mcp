@@ -2373,12 +2373,12 @@ fn tools_list_full() -> Value {
             },
             {
                 "name": "nubi_create_doc",
-                "description": "Create a doc (for example a spec drafted from a conversation), placed in a collection or under another doc: give collection_id, parent_doc_id or both (at least one is required). Content is Markdown and becomes version 1. Docs start as drafts; people move them to review and approval. Returns a `url` field — always share it so people can access the doc directly.",
+                "description": "Create a doc (for example a spec drafted from a conversation), placed in a collection or under another doc: give collection_id, parent_doc_id or both (at least one is required). Content is Markdown and becomes version 1. Docs start as drafts; people move them to review and approval. Returns a `url` field — always share it so people can access the doc directly. Images need the doc's room, so create the doc first, then add them with nubi_update_doc (see there).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "name": { "type": "string", "description": "The doc's title" },
-                        "content": { "type": "string", "description": "The doc as Markdown: headings, lists, checklists, tables, quotes, code and links" },
+                        "content": { "type": "string", "description": "The doc as Markdown: headings, lists, checklists, tables, quotes, code and links. No images yet: add them with nubi_update_doc after the doc exists" },
                         "description": { "type": "string", "description": "One line on what the doc covers (optional)" },
                         "collection_id": { "type": "string", "description": "The collection to file the doc in, as a top-level page (find it with nubi_list_collections or nubi_search_collections)" },
                         "parent_doc_id": { "type": "string", "description": "The doc to nest this one under, as a sub-page. With collection_id too, it must be the parent's collection" }
@@ -2388,12 +2388,12 @@ fn tools_list_full() -> Value {
             },
             {
                 "name": "nubi_update_doc",
-                "description": "Save a new version of a doc: send the whole Markdown, not a diff. Pass base_version from nubi_get_doc. If someone saved in between, nothing is written and you get the latest content and its base_version: merge your change into it and save again.",
+                "description": "Save a new version of a doc: send the whole Markdown, not a diff. Pass base_version from nubi_get_doc. If someone saved in between, nothing is written and you get the latest content and its base_version: merge your change into it and save again. To add an image: run `nubi-upload <file> --room <doc_room_id>` in the sandbox (upload to this doc's own room), then put `![alt](nubi-upload://up_...)` in the Markdown, optionally with a width: `#w=s`, `#w=m` or `#w=l` after the id. Each reference must be a ready upload in this doc (else 400 `invalid_upload_ref`), at most 100 per save. External image URLs don't display: only their alt text shows.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "room_id": { "type": "string", "description": "The doc room id" },
-                        "content": { "type": "string", "description": "The whole doc as Markdown" },
+                        "content": { "type": "string", "description": "The whole doc as Markdown. Images as ![alt](nubi-upload://up_...), optionally ending in #w=s|m|l, from nubi-upload to this doc's room" },
                         "base_version": { "type": ["integer", "null"], "description": "The base_version you read with nubi_get_doc. null only for a doc with no versions yet." }
                     },
                     "required": ["room_id", "content", "base_version"]
@@ -4721,6 +4721,43 @@ mod tests {
         let props = &doc["inputSchema"]["properties"];
         assert!(props["collection_id"]["description"].is_string());
         assert!(props["parent_doc_id"]["description"].is_string());
+    }
+
+    #[test]
+    fn doc_tools_say_how_to_add_an_image() {
+        let tools = tools_list_full();
+        let tool = |name: &str| {
+            tools["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap()
+                .clone()
+        };
+        let update = tool("nubi_update_doc");
+        let desc = update["description"].as_str().unwrap();
+        for needle in [
+            "nubi-upload <file> --room",
+            "nubi-upload://up_",
+            "#w=s",
+            "invalid_upload_ref",
+        ] {
+            assert!(
+                desc.contains(needle),
+                "nubi_update_doc description lacks {needle}"
+            );
+        }
+        let content = update["inputSchema"]["properties"]["content"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(content.contains("nubi-upload://up_"));
+        // A new doc has no room to upload to yet: create first, then update
+        let create = tool("nubi_create_doc");
+        assert!(create["description"]
+            .as_str()
+            .unwrap()
+            .contains("nubi_update_doc"));
     }
 
     /// Claude's tool API refuses an input schema with oneOf, anyOf or allOf
