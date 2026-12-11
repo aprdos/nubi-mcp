@@ -755,9 +755,14 @@ impl NubiClient {
         description: Option<&str>,
         collection_id: Option<&str>,
         parent_doc_id: Option<&str>,
+        is_public: Option<bool>,
     ) -> Result<Value, String> {
         let path = format!("/v1/spaces/{}/rooms", self.space_id().await);
         let mut body = json!({ "name": name, "room_type": "doc" });
+        // Absent leaves the engine default (public)
+        if let Some(public) = is_public {
+            body["is_public"] = json!(public);
+        }
         if let Some(c) = content.filter(|c| !c.trim().is_empty()) {
             body["content"] = json!(c);
         }
@@ -2381,7 +2386,8 @@ fn tools_list_full() -> Value {
                         "content": { "type": "string", "description": "The doc as Markdown: headings, lists, checklists, tables, quotes, code and links" },
                         "description": { "type": "string", "description": "One line on what the doc covers (optional)" },
                         "collection_id": { "type": "string", "description": "The collection to file the doc in, as a top-level page (find it with nubi_list_collections or nubi_search_collections)" },
-                        "parent_doc_id": { "type": "string", "description": "The doc to nest this one under, as a sub-page. With collection_id too, it must be the parent's collection" }
+                        "parent_doc_id": { "type": "string", "description": "The doc to nest this one under, as a sub-page. With collection_id too, it must be the parent's collection" },
+                        "is_public": { "type": "boolean", "description": "Optional, default true: anyone in the space can find and open the doc. false: private, only members invited to the doc can open it" }
                     },
                     "required": ["name"]
                 }
@@ -2930,6 +2936,16 @@ async fn handle_tool_call(
                         .to_string(),
                 );
             }
+            // Optional, but a wrong type is refused rather than dropped:
+            // silently creating a public doc the caller meant private leaks it
+            let is_public = match args.get("is_public") {
+                None => None,
+                Some(Value::Bool(b)) => Some(*b),
+                Some(_) => return Err(
+                    "is_public must be true or false (a boolean); leave it out for a public doc"
+                        .to_string(),
+                ),
+            };
             client
                 .create_doc(
                     name,
@@ -2937,6 +2953,7 @@ async fn handle_tool_call(
                     args["description"].as_str(),
                     collection_id,
                     parent_doc_id,
+                    is_public,
                 )
                 .await
         }
@@ -6735,7 +6752,7 @@ mod tests {
     async fn create_doc_sends_the_first_version() {
         let (client, state) = spawn_doc_engine(two_versions()).await;
         let created = client
-            .create_doc("Rollout", Some("## Context\n"), None, None, None)
+            .create_doc("Rollout", Some("## Context\n"), None, None, None, None)
             .await
             .unwrap();
         assert_eq!(created["room_id"], "new-doc");
@@ -6750,10 +6767,63 @@ mod tests {
 
         // Blank content is left out, so the doc starts with no version
         client
-            .create_doc("Notes", Some("   "), None, None, None)
+            .create_doc("Notes", Some("   "), None, None, None, None)
             .await
             .unwrap();
         assert!(state.lock().await.created[1].get("content").is_none());
+        // is_public absent: the field is not sent, the engine default holds
+        assert!(state.lock().await.created[0].get("is_public").is_none());
+    }
+
+    #[test]
+    fn create_doc_schema_offers_is_public_as_an_optional_boolean() {
+        let tools = tools_list_full();
+        let doc = tools["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "nubi_create_doc")
+            .unwrap()
+            .clone();
+        let prop = &doc["inputSchema"]["properties"]["is_public"];
+        assert_eq!(prop["type"], "boolean");
+        assert!(prop["description"].as_str().unwrap().contains("invited"));
+        let required = doc["inputSchema"]["required"].as_array().unwrap();
+        assert!(!required.contains(&json!("is_public")));
+    }
+
+    #[tokio::test]
+    async fn create_doc_sends_is_public_when_given() {
+        let (client, state) = spawn_doc_engine(two_versions()).await;
+        for (i, public) in [false, true].into_iter().enumerate() {
+            call_work_tool(
+                &client,
+                "nubi_create_doc",
+                json!({ "name": "Secret", "collection_id": "c1", "is_public": public }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(state.lock().await.created[i]["is_public"], json!(public));
+        }
+    }
+
+    #[tokio::test]
+    async fn create_doc_refuses_an_is_public_that_is_not_a_boolean() {
+        let (client, state) = spawn_doc_engine(two_versions()).await;
+        for bad in [json!("false"), json!(0), json!(1), Value::Null] {
+            let err = call_work_tool(
+                &client,
+                "nubi_create_doc",
+                json!({ "name": "Secret", "collection_id": "c1", "is_public": bad }),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.contains("is_public must be true or false"),
+                "{bad}: {err}"
+            );
+        }
+        assert!(state.lock().await.created.is_empty(), "nothing was created");
     }
 
     #[test]
