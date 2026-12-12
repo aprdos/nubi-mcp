@@ -681,18 +681,21 @@ impl NubiClient {
                 Ok(m) => meta = m,
                 // Undo the create, so a retry does not leave a duplicate set
                 Err(e) => {
-                    let undone = self
+                    let removed = match self
                         .request_with_status(reqwest::Method::DELETE, &set_path, None)
                         .await
-                        .is_ok_and(|(st, _)| st.is_success());
-                    return Err(if undone {
-                        format!(
+                    {
+                        Ok((st, _)) if st.is_success() => Ok(()),
+                        Ok((st, _)) => Err(format!("HTTP {st}")),
+                        Err(de) => Err(de),
+                    };
+                    return Err(match removed {
+                        Ok(()) => format!(
                             "apply_to_all could not be set, so the skill set was not created: {e}"
-                        )
-                    } else {
-                        format!(
-                            "skill set {set_id} was created, but apply_to_all could not be set and the set could not be removed: {e}. Do not create it again; ask a space admin to turn apply_to_all on for {set_id}"
-                        )
+                        ),
+                        Err(de) => format!(
+                            "skill set {set_id} was created, but apply_to_all could not be set ({e}) and the set could not be removed ({de}). Do not create it again; ask a space admin to turn apply_to_all on for {set_id}"
+                        ),
                     });
                 }
             }
@@ -5793,6 +5796,8 @@ mod tests {
         /// Answer a skill-set PATCH with 403, as the engine does for a
         /// caller who is not a space admin
         patch_forbidden: Arc<Mutex<bool>>,
+        /// Answer a skill-set DELETE with 500
+        delete_fails: Arc<Mutex<bool>>,
         /// Run once, by the next `/mandate` request before it answers: what
         /// a test wants to happen while that fetch is in flight.
         mid_flight: MidFlight,
@@ -5927,7 +5932,11 @@ mod tests {
                 .delete(
                     |State(e): State<MockEngine>, uri: axum::http::Uri| async move {
                         e.paths.lock().await.push(format!("DELETE {uri}"));
-                        axum::http::StatusCode::NO_CONTENT
+                        if *e.delete_fails.lock().await {
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+                        } else {
+                            axum::http::StatusCode::NO_CONTENT
+                        }
                     },
                 ),
             )
@@ -6453,6 +6462,25 @@ mod tests {
                 "DELETE /v1/spaces/s/skill-sets/new-set-abc",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_set_that_cannot_be_removed_is_named_with_both_errors() {
+        let (base, engine) = spawn_engine(None).await;
+        *engine.patch_forbidden.lock().await = true;
+        *engine.delete_fails.lock().await = true;
+        let (client, config) = stdio_client(&base);
+        let out = call(
+            &client,
+            &config,
+            "nubi_create_skill_set",
+            json!({ "name": "New Set", "apply_to_all": true }),
+        )
+        .await;
+        assert!(out.contains("skill set new-set-abc was created"), "{out}");
+        assert!(out.contains("only a space owner or admin"), "{out}");
+        assert!(out.contains("500"), "{out}");
+        assert!(out.contains("Do not create it again"), "{out}");
     }
 
     #[tokio::test]
