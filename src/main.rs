@@ -660,7 +660,13 @@ impl NubiClient {
         // The engine takes the toggle on update only: a second call, after
         // the set exists.
         if apply_to_all {
-            let set_id = meta["id"].as_str().unwrap_or_default().to_string();
+            let set_id = match meta["id"].as_str() {
+                Some(id) if !id.is_empty() => id.to_string(),
+                _ => return Err(
+                    "skill set was created, but the reply had no id, so apply_to_all was not set"
+                        .to_string(),
+                ),
+            };
             let patch = format!("{path}/{}", urlencoding::encode(&set_id));
             meta = self
                 .request(
