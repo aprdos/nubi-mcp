@@ -645,7 +645,9 @@ impl NubiClient {
         if let Some(d) = description.filter(|d| !d.trim().is_empty()) {
             body["description"] = json!(d);
         }
-        if let Some(s) = status {
+        // A set for every bot is meant to reach them now: published unless
+        // the caller asked for a draft
+        if let Some(s) = status.or(apply_to_all.then_some("published")) {
             body["status"] = json!(s);
         }
         if let Some(st) = source_type {
@@ -667,17 +669,33 @@ impl NubiClient {
                         .to_string(),
                 ),
             };
-            let patch = format!("{path}/{}", urlencoding::encode(&set_id));
-            meta = self
+            let set_path = format!("{path}/{}", urlencoding::encode(&set_id));
+            match self
                 .request(
                     reqwest::Method::PATCH,
-                    &patch,
+                    &set_path,
                     Some(json!({ "apply_to_all": true })),
                 )
                 .await
-                .map_err(|e| {
-                    format!("skill set {set_id} was created, but apply_to_all was not set: {e}")
-                })?;
+            {
+                Ok(m) => meta = m,
+                // Undo the create, so a retry does not leave a duplicate set
+                Err(e) => {
+                    let undone = self
+                        .request_with_status(reqwest::Method::DELETE, &set_path, None)
+                        .await
+                        .is_ok_and(|(st, _)| st.is_success());
+                    return Err(if undone {
+                        format!(
+                            "apply_to_all could not be set, so the skill set was not created: {e}"
+                        )
+                    } else {
+                        format!(
+                            "skill set {set_id} was created, but apply_to_all could not be set and the set could not be removed: {e}. Do not create it again; ask a space admin to turn apply_to_all on for {set_id}"
+                        )
+                    });
+                }
+            }
         }
         let kind = &meta["kind"];
         Ok(json!({
@@ -2306,7 +2324,7 @@ fn tools_list_full() -> Value {
                         "name": { "type": "string", "description": "The skill set's name" },
                         "description": { "type": "string", "description": "A short description (optional)" },
                         "status": { "type": "string", "enum": ["draft", "published", "archived"], "description": "Publication status (default: draft)" },
-                        "apply_to_all": { "type": "boolean", "description": "Optional, default false. true: every bot in the space carries the set, including bots added later, without attaching it, and it does not count toward an agent's 8 sets. Takes effect once the set is published. Needs a space owner or admin" },
+                        "apply_to_all": { "type": "boolean", "description": "Optional, default false. true: every bot in the space carries the set, including bots added later, without attaching it, and it does not count toward an agent's 8 sets. Takes effect once the set is published, and with apply_to_all the set is created published unless you pass status draft. Cannot be combined with status archived. Needs a space owner or admin: otherwise nothing is created" },
                         "skills": {
                             "type": "array",
                             "description": "Skills in resolution order",
@@ -2923,6 +2941,12 @@ async fn handle_tool_call(
                     )
                 }
             };
+            if apply_to_all && args["status"].as_str() == Some("archived") {
+                return Err(
+                    "an archived set cannot apply to all agents: leave out status, or pass draft or published"
+                        .to_string(),
+                );
+            }
             client
                 .create_skill_set(
                     name,
@@ -5766,6 +5790,9 @@ mod tests {
         if_none_match: Arc<Mutex<Vec<Option<String>>>>,
         sent: SentBodies,
         paths: Arc<Mutex<Vec<String>>>,
+        /// Answer a skill-set PATCH with 403, as the engine does for a
+        /// caller who is not a space admin
+        patch_forbidden: Arc<Mutex<bool>>,
         /// Run once, by the next `/mandate` request before it answers: what
         /// a test wants to happen while that fetch is in flight.
         mid_flight: MidFlight,
@@ -5860,7 +5887,7 @@ mod tests {
                         axum::Json(json!({
                             "id": "new-set-abc",
                             "name": "New Set",
-                            "kind": { "status": "published", "source_type": "user", "revision": 0 }
+                            "kind": { "status": "published", "source_type": "user", "revision": 1 }
                         }))
                     },
                 ),
@@ -5880,12 +5907,27 @@ mod tests {
                         e.paths.lock().await.push(format!("PATCH {uri}"));
                         let on = body["apply_to_all"].as_bool().unwrap_or(false);
                         e.sent.lock().await.push(body);
-                        axum::Json(json!({
-                            "id": "new-set-abc",
-                            "name": "New Set",
-                            "kind": { "status": "published", "source_type": "user",
-                                      "revision": 1, "apply_to_all": on }
-                        }))
+                        if *e.patch_forbidden.lock().await {
+                            return (
+                                axum::http::StatusCode::FORBIDDEN,
+                                axum::Json(json!({ "error": "only a space owner or admin can change apply_to_all" })),
+                            );
+                        }
+                        (
+                            axum::http::StatusCode::OK,
+                            axum::Json(json!({
+                                "id": "new-set-abc",
+                                "name": "New Set",
+                                "kind": { "status": "published", "source_type": "user",
+                                          "revision": 2, "apply_to_all": on }
+                            })),
+                        )
+                    },
+                )
+                .delete(
+                    |State(e): State<MockEngine>, uri: axum::http::Uri| async move {
+                        e.paths.lock().await.push(format!("DELETE {uri}"));
+                        axum::http::StatusCode::NO_CONTENT
                     },
                 ),
             )
@@ -6345,7 +6387,7 @@ mod tests {
         .await;
         let out: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(out["apply_to_all"], true);
-        assert_eq!(out["revision"], 1);
+        assert_eq!(out["revision"], 2);
         assert_eq!(
             *engine.paths.lock().await,
             vec![
@@ -6356,6 +6398,79 @@ mod tests {
         let sent = engine.sent.lock().await;
         assert!(sent[0].get("apply_to_all").is_none());
         assert_eq!(sent[1], json!({ "apply_to_all": true }));
+    }
+
+    #[tokio::test]
+    async fn apply_to_all_without_a_status_creates_the_set_published() {
+        let (base, engine) = spawn_engine(None).await;
+        let (client, config) = stdio_client(&base);
+        call(
+            &client,
+            &config,
+            "nubi_create_skill_set",
+            json!({ "name": "New Set", "apply_to_all": true }),
+        )
+        .await;
+        call(
+            &client,
+            &config,
+            "nubi_create_skill_set",
+            json!({ "name": "New Set", "status": "draft", "apply_to_all": true }),
+        )
+        .await;
+        call(
+            &client,
+            &config,
+            "nubi_create_skill_set",
+            json!({ "name": "New Set" }),
+        )
+        .await;
+        let sent = engine.sent.lock().await;
+        assert_eq!(sent[0]["status"], "published");
+        assert_eq!(sent[2]["status"], "draft");
+        assert!(sent[4].get("status").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_refused_toggle_removes_the_set_it_just_created() {
+        let (base, engine) = spawn_engine(None).await;
+        *engine.patch_forbidden.lock().await = true;
+        let (client, config) = stdio_client(&base);
+        let out = call(
+            &client,
+            &config,
+            "nubi_create_skill_set",
+            json!({ "name": "New Set", "apply_to_all": true }),
+        )
+        .await;
+        assert!(out.contains("the skill set was not created"), "{out}");
+        assert!(out.contains("only a space owner or admin"), "{out}");
+        assert_eq!(
+            *engine.paths.lock().await,
+            vec![
+                "/v1/spaces/s/skill-sets",
+                "PATCH /v1/spaces/s/skill-sets/new-set-abc",
+                "DELETE /v1/spaces/s/skill-sets/new-set-abc",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_archived_set_for_every_agent_is_refused_before_any_call() {
+        let (base, engine) = spawn_engine(None).await;
+        let (client, config) = stdio_client(&base);
+        let out = call(
+            &client,
+            &config,
+            "nubi_create_skill_set",
+            json!({ "name": "New Set", "status": "archived", "apply_to_all": true }),
+        )
+        .await;
+        assert!(
+            out.contains("an archived set cannot apply to all agents"),
+            "{out}"
+        );
+        assert!(engine.paths.lock().await.is_empty());
     }
 
     #[tokio::test]
