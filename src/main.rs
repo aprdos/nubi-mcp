@@ -638,6 +638,7 @@ impl NubiClient {
         status: Option<&str>,
         source_type: Option<&str>,
         skills: Option<&[Value]>,
+        apply_to_all: bool,
     ) -> Result<Value, String> {
         let path = format!("/v1/spaces/{}/skill-sets", self.space_id().await);
         let mut body = json!({ "name": name });
@@ -653,9 +654,25 @@ impl NubiClient {
         if let Some(sk) = skills {
             body["skills"] = json!(sk);
         }
-        let meta = self
+        let mut meta = self
             .request(reqwest::Method::POST, &path, Some(body))
             .await?;
+        // The engine takes the toggle on update only: a second call, after
+        // the set exists.
+        if apply_to_all {
+            let set_id = meta["id"].as_str().unwrap_or_default().to_string();
+            let patch = format!("{path}/{}", urlencoding::encode(&set_id));
+            meta = self
+                .request(
+                    reqwest::Method::PATCH,
+                    &patch,
+                    Some(json!({ "apply_to_all": true })),
+                )
+                .await
+                .map_err(|e| {
+                    format!("skill set {set_id} was created, but apply_to_all was not set: {e}")
+                })?;
+        }
         let kind = &meta["kind"];
         Ok(json!({
             "set_id": meta["id"],
@@ -663,6 +680,7 @@ impl NubiClient {
             "status": kind["status"],
             "source_type": kind["source_type"],
             "revision": kind["revision"],
+            "apply_to_all": kind["apply_to_all"].as_bool().unwrap_or(false),
         }))
     }
 
@@ -2282,6 +2300,7 @@ fn tools_list_full() -> Value {
                         "name": { "type": "string", "description": "The skill set's name" },
                         "description": { "type": "string", "description": "A short description (optional)" },
                         "status": { "type": "string", "enum": ["draft", "published", "archived"], "description": "Publication status (default: draft)" },
+                        "apply_to_all": { "type": "boolean", "description": "Optional, default false. true: every bot in the space carries the set, including bots added later, without attaching it, and it does not count toward an agent's 8 sets. Takes effect once the set is published. Needs a space owner or admin" },
                         "skills": {
                             "type": "array",
                             "description": "Skills in resolution order",
@@ -2886,6 +2905,18 @@ async fn handle_tool_call(
         "nubi_create_skill_set" => {
             let name = args["name"].as_str().ok_or("name required")?;
             let skills = args["skills"].as_array().map(|a| a.as_slice());
+            // Optional, but a wrong type is refused rather than dropped: the
+            // caller meant to reach every bot, or meant not to
+            let apply_to_all = match args.get("apply_to_all") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => {
+                    return Err(
+                        "apply_to_all must be true or false (a boolean); leave it out for a set only attached agents carry"
+                            .to_string(),
+                    )
+                }
+            };
             client
                 .create_skill_set(
                     name,
@@ -2893,6 +2924,7 @@ async fn handle_tool_call(
                     args["status"].as_str(),
                     args["source_type"].as_str(),
                     skills,
+                    apply_to_all,
                 )
                 .await
         }
@@ -5814,12 +5846,15 @@ mod tests {
                     },
                 )
                 .post(
-                    |State(e): State<MockEngine>, uri: axum::http::Uri| async move {
+                    |State(e): State<MockEngine>,
+                     uri: axum::http::Uri,
+                     axum::Json(body): axum::Json<Value>| async move {
                         e.paths.lock().await.push(uri.to_string());
+                        e.sent.lock().await.push(body);
                         axum::Json(json!({
                             "id": "new-set-abc",
                             "name": "New Set",
-                            "kind": { "status": "draft", "source_type": "system", "revision": 0 }
+                            "kind": { "status": "published", "source_type": "user", "revision": 0 }
                         }))
                     },
                 ),
@@ -5830,6 +5865,21 @@ mod tests {
                     |State(e): State<MockEngine>, uri: axum::http::Uri| async move {
                         e.paths.lock().await.push(uri.to_string());
                         axum::Json(json!({ "id": "tier1", "skills": [] }))
+                    },
+                )
+                .patch(
+                    |State(e): State<MockEngine>,
+                     uri: axum::http::Uri,
+                     axum::Json(body): axum::Json<Value>| async move {
+                        e.paths.lock().await.push(format!("PATCH {uri}"));
+                        let on = body["apply_to_all"].as_bool().unwrap_or(false);
+                        e.sent.lock().await.push(body);
+                        axum::Json(json!({
+                            "id": "new-set-abc",
+                            "name": "New Set",
+                            "kind": { "status": "published", "source_type": "user",
+                                      "revision": 1, "apply_to_all": on }
+                        }))
                     },
                 ),
             )
@@ -6274,6 +6324,88 @@ mod tests {
                 "/v1/spaces/s/skill-sets",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn creating_a_skill_set_for_every_agent_turns_it_on_after_creating() {
+        let (base, engine) = spawn_engine(None).await;
+        let (client, config) = stdio_client(&base);
+        let out = call(
+            &client,
+            &config,
+            "nubi_create_skill_set",
+            json!({ "name": "New Set", "status": "published", "apply_to_all": true }),
+        )
+        .await;
+        let out: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(out["apply_to_all"], true);
+        assert_eq!(out["revision"], 1);
+        assert_eq!(
+            *engine.paths.lock().await,
+            vec![
+                "/v1/spaces/s/skill-sets",
+                "PATCH /v1/spaces/s/skill-sets/new-set-abc",
+            ]
+        );
+        let sent = engine.sent.lock().await;
+        assert!(sent[0].get("apply_to_all").is_none());
+        assert_eq!(sent[1], json!({ "apply_to_all": true }));
+    }
+
+    #[tokio::test]
+    async fn creating_a_skill_set_without_apply_to_all_makes_one_call() {
+        let (base, engine) = spawn_engine(None).await;
+        let (client, config) = stdio_client(&base);
+        for args in [
+            json!({ "name": "New Set" }),
+            json!({ "name": "New Set", "apply_to_all": false }),
+            json!({ "name": "New Set", "apply_to_all": null }),
+        ] {
+            let out = call(&client, &config, "nubi_create_skill_set", args).await;
+            let out: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(out["apply_to_all"], false);
+        }
+        assert_eq!(engine.paths.lock().await.len(), 3);
+        assert!(engine
+            .paths
+            .lock()
+            .await
+            .iter()
+            .all(|p| !p.starts_with("PATCH")));
+    }
+
+    #[tokio::test]
+    async fn apply_to_all_that_is_not_a_boolean_is_refused_before_any_call() {
+        let (base, engine) = spawn_engine(None).await;
+        let (client, config) = stdio_client(&base);
+        for bad in [json!("true"), json!(1), json!([true]), json!({})] {
+            let out = call(
+                &client,
+                &config,
+                "nubi_create_skill_set",
+                json!({ "name": "New Set", "apply_to_all": bad }),
+            )
+            .await;
+            assert!(out.contains("apply_to_all must be true or false"), "{out}");
+        }
+        assert!(engine.paths.lock().await.is_empty());
+    }
+
+    #[test]
+    fn apply_to_all_is_a_boolean_with_no_limit_mentioned() {
+        let tools = tools_list_full();
+        let create = tools["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "nubi_create_skill_set")
+            .unwrap()
+            .clone();
+        let prop = &create["inputSchema"]["properties"]["apply_to_all"];
+        assert_eq!(prop["type"], "boolean");
+        let desc = prop["description"].as_str().unwrap();
+        assert!(desc.contains("every bot in the space"));
+        assert!(!desc.contains("at most") && !desc.contains("limit"));
     }
 
     #[tokio::test]
