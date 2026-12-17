@@ -2542,7 +2542,7 @@ fn tools_list_full() -> Value {
                     "type": "object",
                     "properties": {
                         "room_id": { "type": "string", "description": "The room to post in" },
-                        "text": { "type": "string", "description": "The message, in Markdown" },
+                        "text": { "type": "string", "description": "The message, in Markdown. `[msg:<room_id>#<index>]` shows that message as a card to whoever can read its room" },
                         "mentions": {
                             "type": "array",
                             "items": { "type": "string" },
