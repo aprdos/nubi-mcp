@@ -874,6 +874,48 @@ impl NubiClient {
         }))
     }
 
+    /// File a doc elsewhere: its collection, parent page and/or position
+    /// among its siblings. `Some("")` clears a collection or parent; `None`
+    /// leaves the field out so the engine keeps it. Engine errors (rights,
+    /// unknown collection, a parent loop) come back as the engine wrote them.
+    async fn move_doc(
+        &self,
+        room_id: &str,
+        collection_id: Option<&str>,
+        parent_doc_id: Option<&str>,
+        position: Option<u64>,
+    ) -> Result<Value, String> {
+        if collection_id.is_none() && parent_doc_id.is_none() && position.is_none() {
+            return Err(
+                "at least one of collection_id, parent_doc_id or position required".to_string(),
+            );
+        }
+        let path = format!(
+            "/v1/spaces/{}/documents/{}",
+            self.space_id().await,
+            urlencoding::encode(room_id)
+        );
+        let mut body = json!({});
+        if let Some(c) = collection_id {
+            body["collection_id"] = json!(c.trim());
+        }
+        if let Some(p) = parent_doc_id {
+            body["parent_id"] = json!(p.trim());
+        }
+        if let Some(pos) = position {
+            body["position"] = json!(pos);
+        }
+        let mut placed = self
+            .request(reqwest::Method::PATCH, &path, Some(body))
+            .await?;
+        if let Some(url) = self.room_url("doc", room_id).await {
+            if let Some(obj) = placed.as_object_mut() {
+                obj.insert("url".into(), json!(url));
+            }
+        }
+        Ok(placed)
+    }
+
     /// `request`, but a non-2xx answer comes back with its status instead of
     /// as an error, for callers that act on a specific status.
     async fn request_with_status(
@@ -2452,6 +2494,20 @@ fn tools_list_full() -> Value {
                 }
             },
             {
+                "name": "nubi_move_doc",
+                "description": "Move a doc: file it in another collection, nest it under another doc, or reorder it among its siblings. Give at least one of collection_id, parent_doc_id and position; what you leave out stays as it is. Moving to another collection without a parent_doc_id puts the doc at that collection's top level. Its sub-pages move along with it, keeping their place below it. The doc keeps its content, versions, history and members. Needs owner or admin rights on the doc. Returns where the doc now sits and moved_pages, the number of sub-pages that moved with it.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "room_id": { "type": "string", "description": "The doc room id to move" },
+                        "collection_id": { "type": "string", "description": "The collection to move it to (find it with nubi_list_collections or nubi_search_collections). An empty string takes it out of any collection" },
+                        "parent_doc_id": { "type": "string", "description": "The doc to nest it under, as a sub-page: a doc you can read in the same collection, not this doc or one of its own sub-pages. An empty string makes it a top-level page" },
+                        "position": { "type": "integer", "minimum": 0, "description": "Its place among its siblings, 0 first" }
+                    },
+                    "required": ["room_id"]
+                }
+            },
+            {
                 "name": "nubi_get_room",
                 "description": "Read a room: its kind, name and members with their roles. For a Work this includes its steps.",
                 "inputSchema": {
@@ -3038,6 +3094,30 @@ async fn handle_tool_call(
                 ),
             };
             client.update_doc(room_id, content, base_version).await
+        }
+        "nubi_move_doc" => {
+            let room_id = args["room_id"].as_str().ok_or("room_id required")?;
+            // Absent keeps the field; an empty string clears it. A wrong type
+            // is refused rather than dropped, so nothing moves by surprise.
+            let id_arg = |key: &str| -> Result<Option<&str>, String> {
+                match args.get(key) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(Value::String(s)) => Ok(Some(s.as_str())),
+                    Some(_) => Err(format!("{key} must be a string id, or \"\" to clear it")),
+                }
+            };
+            let collection_id = id_arg("collection_id")?;
+            let parent_doc_id = id_arg("parent_doc_id")?;
+            let position = match args.get("position") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(
+                    v.as_u64()
+                        .ok_or("position must be a whole number, 0 or more")?,
+                ),
+            };
+            client
+                .move_doc(room_id, collection_id, parent_doc_id, position)
+                .await
         }
         "nubi_get_room" => {
             let room_id = args["room_id"].as_str().ok_or("room_id required")?;
@@ -6063,6 +6143,7 @@ mod tests {
                 "nubi_get_doc",
                 "nubi_create_doc",
                 "nubi_update_doc",
+                "nubi_move_doc",
                 "nubi_create_schedule",
                 "nubi_list_schedules",
                 "nubi_get_schedule",
@@ -6843,6 +6924,7 @@ mod tests {
         versions: Vec<(u64, &'static str, String)>,
         next_index: u64,
         created: Vec<Value>,
+        placed: Vec<Value>,
     }
 
     type DocState = Arc<Mutex<MockDoc>>;
@@ -6934,6 +7016,31 @@ mod tests {
                     axum::Json(json!({ "version": { "index": index, "number": number, "saved_at_ms": 2 } })).into_response()
                 }),
             )
+            .route(
+                "/v1/spaces/{space}/documents/{room}",
+                axum::routing::patch(|State(s): State<DocState>, Path((_, room)): Path<(String, String)>, axum::Json(body): axum::Json<Value>| async move {
+                    s.lock().await.placed.push(body.clone());
+                    if room == "not-mine" {
+                        return (StatusCode::FORBIDDEN, axum::Json(json!({
+                            "error": { "code": "forbidden", "message": "only the doc's owner or an admin can do this" }
+                        }))).into_response();
+                    }
+                    if body["parent_id"] == "prd" {
+                        return (StatusCode::BAD_REQUEST, axum::Json(json!({
+                            "error": { "code": "bad_request", "message": "a doc cannot be its own parent" }
+                        }))).into_response();
+                    }
+                    axum::Json(json!({
+                        "id": room,
+                        "collection_id": body.get("collection_id").cloned().unwrap_or(json!("c1")),
+                        "parent_id": body.get("parent_id").cloned().unwrap_or(Value::Null),
+                        "position": body.get("position").cloned().unwrap_or(json!(0)),
+                        "title": "PRD", "status": "draft", "owner": "me",
+                        "version_count": 2, "updated_at_ms": 2,
+                        "moved_pages": 3
+                    })).into_response()
+                }),
+            )
             .with_state(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -6960,6 +7067,7 @@ mod tests {
             ],
             next_index: 5,
             created: Vec::new(),
+            placed: Vec::new(),
         }
     }
 
@@ -7064,6 +7172,140 @@ mod tests {
         // Saving again on the latest goes through
         let retried = client.update_doc("prd", "merged", Some(3)).await.unwrap();
         assert_eq!(retried["saved"], true);
+    }
+
+    #[tokio::test]
+    async fn move_doc_patches_the_placement_and_maps_parent_doc_id() {
+        let (client, state) = spawn_doc_engine(two_versions()).await;
+        let moved = call_work_tool(
+            &client,
+            "nubi_move_doc",
+            json!({ "room_id": "prd", "collection_id": "c2", "parent_doc_id": "rfc", "position": 1 }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            state.lock().await.placed[0],
+            json!({ "collection_id": "c2", "parent_id": "rfc", "position": 1 })
+        );
+        assert_eq!(moved["collection_id"], "c2");
+        assert_eq!(moved["moved_pages"], 3);
+        assert_eq!(moved["url"], "https://app.nubi.chat/dashboard/docs/prd");
+    }
+
+    #[tokio::test]
+    async fn move_doc_sends_only_what_was_given_and_empty_clears() {
+        let (client, state) = spawn_doc_engine(two_versions()).await;
+        call_work_tool(
+            &client,
+            "nubi_move_doc",
+            json!({ "room_id": "prd", "collection_id": "c2" }),
+        )
+        .await
+        .unwrap();
+        call_work_tool(
+            &client,
+            "nubi_move_doc",
+            json!({ "room_id": "prd", "parent_doc_id": "" }),
+        )
+        .await
+        .unwrap();
+        call_work_tool(
+            &client,
+            "nubi_move_doc",
+            json!({ "room_id": "prd", "position": 0 }),
+        )
+        .await
+        .unwrap();
+        let placed = state.lock().await.placed.clone();
+        // Moving collection alone sends no parent: the engine puts it at the top
+        assert_eq!(placed[0], json!({ "collection_id": "c2" }));
+        assert_eq!(placed[1], json!({ "parent_id": "" }));
+        assert_eq!(placed[2], json!({ "position": 0 }));
+    }
+
+    #[tokio::test]
+    async fn move_doc_refuses_nothing_to_change_and_wrong_types() {
+        let (client, state) = spawn_doc_engine(two_versions()).await;
+        for (args, needle) in [
+            (json!({ "room_id": "prd" }), "at least one of"),
+            (
+                json!({ "room_id": "prd", "position": null }),
+                "at least one of",
+            ),
+            (json!({ "collection_id": "c2" }), "room_id required"),
+            (
+                json!({ "room_id": "prd", "position": -1 }),
+                "position must be",
+            ),
+            (
+                json!({ "room_id": "prd", "position": "2" }),
+                "position must be",
+            ),
+            (
+                json!({ "room_id": "prd", "collection_id": 7 }),
+                "collection_id must be",
+            ),
+            (
+                json!({ "room_id": "prd", "parent_doc_id": false }),
+                "parent_doc_id must be",
+            ),
+        ] {
+            let err = call_work_tool(&client, "nubi_move_doc", args.clone())
+                .await
+                .unwrap_err();
+            assert!(err.contains(needle), "{args}: {err}");
+        }
+        assert!(state.lock().await.placed.is_empty(), "nothing was sent");
+    }
+
+    #[tokio::test]
+    async fn move_doc_passes_engine_errors_through() {
+        let (client, _) = spawn_doc_engine(two_versions()).await;
+        let err = call_work_tool(
+            &client,
+            "nubi_move_doc",
+            json!({ "room_id": "not-mine", "position": 2 }),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.starts_with("HTTP 403"), "{err}");
+        assert!(err.contains("only the doc's owner or an admin"), "{err}");
+        let err = call_work_tool(
+            &client,
+            "nubi_move_doc",
+            json!({ "room_id": "prd", "parent_doc_id": "prd" }),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.starts_with("HTTP 400"), "{err}");
+        assert!(err.contains("a doc cannot be its own parent"), "{err}");
+    }
+
+    #[test]
+    fn move_doc_description_says_what_moves_and_who_can() {
+        let tools = tools_list_full();
+        let tool = tools["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "nubi_move_doc")
+            .unwrap()
+            .clone();
+        let d = tool["description"].as_str().unwrap();
+        for needle in [
+            "top level",
+            "sub-pages move along",
+            "history",
+            "owner or admin",
+        ] {
+            assert!(d.contains(needle), "description lacks {needle}");
+        }
+        assert_eq!(tool["inputSchema"]["required"], json!(["room_id"]));
+        assert_eq!(
+            tool["inputSchema"]["properties"]["position"]["type"],
+            "integer"
+        );
     }
 
     #[tokio::test]
