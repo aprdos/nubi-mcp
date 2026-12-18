@@ -890,6 +890,17 @@ impl NubiClient {
                 "at least one of collection_id, parent_doc_id or position required".to_string(),
             );
         }
+        // "" clears; whitespace only is a mistake, not a clear.
+        for (name, v) in [
+            ("collection_id", collection_id),
+            ("parent_doc_id", parent_doc_id),
+        ] {
+            if let Some(v) = v {
+                if !v.is_empty() && v.trim().is_empty() {
+                    return Err(format!("{name} is blank: pass an id, or \"\" to clear it"));
+                }
+            }
+        }
         let path = format!(
             "/v1/spaces/{}/documents/{}",
             self.space_id().await,
@@ -7249,6 +7260,14 @@ mod tests {
             (
                 json!({ "room_id": "prd", "parent_doc_id": false }),
                 "parent_doc_id must be",
+            ),
+            (
+                json!({ "room_id": "prd", "collection_id": "  " }),
+                "collection_id is blank",
+            ),
+            (
+                json!({ "room_id": "prd", "parent_doc_id": "\t" }),
+                "parent_doc_id is blank",
             ),
         ] {
             let err = call_work_tool(&client, "nubi_move_doc", args.clone())
