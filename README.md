@@ -125,6 +125,7 @@ On the hosted service these come from AWS SSM Parameter Store, `/nubi/<env>/mcp/
 | `nubi_get_doc` | Read a doc as Markdown (or an older `version`), with its status and the `base_version` to save against |
 | `nubi_create_doc` | Create a doc; its Markdown `content` becomes version 1 |
 | `nubi_update_doc` | Save a new version against `base_version`; on a conflict, returns the latest content to merge into |
+| `nubi_move_doc` | Move a doc to another collection or parent, or reorder it; sub-pages move along |
 | `nubi_reload` | Re-read the token from `NUBI_TOKEN_FILE` (stdio only) |
 
 ---
