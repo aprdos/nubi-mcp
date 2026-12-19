@@ -8532,6 +8532,14 @@ mod tests {
         call_work_tool(&client2, "nubi_read_history", json!({ "room_id": "r1" }))
             .await
             .unwrap();
+        // The old way of reading history: nubi_poll scrolling back.
+        call_work_tool(
+            &client2,
+            "nubi_poll",
+            json!({ "room_id": "r1", "before_index": 9 }),
+        )
+        .await
+        .unwrap();
         call_work_tool(
             &client2,
             "nubi_send",
