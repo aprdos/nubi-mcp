@@ -4279,8 +4279,18 @@ fn typing_requested(headers: &HeaderMap, query: Option<&str>) -> bool {
         .into_iter()
         .flat_map(|q| q.split('&'))
         .filter_map(|kv| kv.split_once('='))
-        .any(|(k, v)| k == "typing" && is_off(v));
+        .any(|(k, v)| query_part(k).eq_ignore_ascii_case("typing") && is_off(&query_part(v)));
     !(header_off || query_off)
+}
+
+/// A query string key or value, URL-decoded (`+` is a space). Undecodable
+/// input stays as written.
+fn query_part(raw: &str) -> String {
+    let spaced = raw.replace('+', " ");
+    match urlencoding::decode(&spaced) {
+        Ok(s) => s.into_owned(),
+        Err(_) => spaced,
+    }
 }
 
 /// Whether a typing switch (header or `NUBI_MCP_AUTO_TYPING`) says off.
@@ -8501,6 +8511,11 @@ mod tests {
         assert!(typing_requested(&h, None));
         assert!(typing_requested(&h, Some("a=b&typing=on")));
         assert!(!typing_requested(&h, Some("a=b&typing=off")));
+        assert!(!typing_requested(&h, Some("Typing=OFF")));
+        assert!(!typing_requested(&h, Some("TYPING=Off")));
+        assert!(!typing_requested(&h, Some("%74yping=%6Ff%66")));
+        assert!(!typing_requested(&h, Some("typing=+off+")));
+        assert!(typing_requested(&h, Some("typingx=off&xtyping=off")));
         h.insert(TYPING_HEADER, "off".parse().unwrap());
         assert!(!typing_requested(&h, None));
     }
