@@ -420,10 +420,14 @@ async fn apply_mandate_update(
     ))
 }
 
+#[derive(Clone)]
 struct NubiClient {
     config: Arc<RwLock<Config>>,
     http: reqwest::Client,
     mandate: Arc<Mutex<MandateState>>,
+    typing: Arc<Typing>,
+    /// False when the harness owns typing: this client then never sets it.
+    typing_on: bool,
 }
 
 impl NubiClient {
@@ -444,7 +448,111 @@ impl NubiClient {
             config,
             http,
             mandate,
+            typing: Arc::default(),
+            typing_on: true,
         }
+    }
+
+    fn typing_on(mut self, on: bool) -> Self {
+        self.typing_on = on;
+        self
+    }
+
+    /// The same client, sharing `typing` with other clients of one agent.
+    fn with_typing(mut self, typing: Arc<Typing>) -> Self {
+        self.typing = typing;
+        self
+    }
+
+    /// Sets typing in a room. Best effort: a failure is logged, never
+    /// returned, since no tool call should fail over an indicator.
+    async fn post_typing(&self, room_id: &str, typing: bool) {
+        let (url, token) = {
+            let config = self.config.read().await;
+            (
+                format!(
+                    "{}/v1/spaces/{}/rooms/{}/typing",
+                    config.base_url, config.space_id, room_id
+                ),
+                config.token.clone(),
+            )
+        };
+        let res = self
+            .http
+            .post(&url)
+            .timeout(TYPING_REQUEST_TIMEOUT)
+            .header("Authorization", format!("Bearer {}", token))
+            .json(&json!({ "typing": typing }))
+            .send()
+            .await;
+        match res {
+            Ok(r) if r.status().is_success() => {}
+            Ok(r) => tracing::warn!(room_id, typing, status = %r.status(), "set typing refused"),
+            Err(e) => tracing::warn!(room_id, typing, error = %e, "set typing failed"),
+        }
+    }
+
+    /// Turns typing on in `room` when one of `entries` asks this agent for
+    /// something, and keeps it on in the background.
+    async fn typing_for_entries<'a>(
+        &self,
+        room_id: &str,
+        entries: impl IntoIterator<Item = &'a Value>,
+        mentioned_only: bool,
+    ) {
+        if !self.typing_on {
+            return;
+        }
+        let me = self.self_id().await;
+        if !entries
+            .into_iter()
+            .any(|e| entry_asks(e, me.as_deref(), mentioned_only))
+        {
+            return;
+        }
+        // The state lock is only ever held for bookkeeping, never across a
+        // request, so this never waits on the typing endpoint.
+        let started = self
+            .typing
+            .state
+            .lock()
+            .await
+            .start(room_id, Instant::now());
+        if let Some(generation) = started {
+            tokio::spawn(run_typing(self.clone(), room_id.to_string(), generation));
+        }
+    }
+
+    /// The agent answered in `room`: typing goes off there, in the
+    /// background so the send returns at once. An answer in a thread also
+    /// ends the work on its parent room, where the mention usually was.
+    fn stop_typing(&self, room_id: &str) {
+        if !self.typing_on {
+            return;
+        }
+        let client = self.clone();
+        let mut rooms = vec![room_id.to_string()];
+        if let Some(parent) = thread_parent(room_id) {
+            rooms.push(parent.to_string());
+        }
+        tokio::spawn(async move {
+            for room in rooms {
+                if !client.typing.state.lock().await.stop(&room) {
+                    continue;
+                }
+                {
+                    // Wait out a refresh already in flight in this room, so
+                    // the clear lands after it.
+                    let _room_guard = client.typing.room_lock(&room).lock_owned().await;
+                    // A new mention may have restarted typing meanwhile: then
+                    // its refresher owns the room and the clear is skipped.
+                    if !client.typing.state.lock().await.rooms.contains_key(&room) {
+                        client.post_typing(&room, false).await;
+                    }
+                }
+                client.typing.prune_room_lock(&room);
+            }
+        });
     }
 
     /// Resolves the caller's mandate with a conditional GET.
@@ -1697,6 +1805,192 @@ impl NubiClient {
     }
 }
 
+// --- Typing ---
+
+/// How often an active typing indicator is refreshed. The engine expires one
+/// after 10s, so this survives two failed refreshes.
+const TYPING_REFRESH: Duration = Duration::from_secs(3);
+/// The longest typing stays on after a mention without the agent answering.
+const TYPING_MAX: Duration = Duration::from_secs(60);
+/// A typing request is best effort: it must never hold up a tool call.
+const TYPING_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// What the refresher of one room does next.
+#[derive(Debug, PartialEq, Eq)]
+enum TypingTick {
+    /// Still working: set typing again.
+    Refresh,
+    /// Ran past the limit without an answer: clear typing and stop.
+    Expire,
+    /// Cleared by a send, or replaced by a newer refresher: stop quietly.
+    Gone,
+}
+
+/// Which rooms this agent shows as typing in, and since when.
+///
+/// An agent that only speaks MCP has no harness telling the engine it is
+/// working, so this server does it: typing goes on when a tool hands the
+/// model a message that asks it for something, and off when the model
+/// answers in that room with `nubi_send`, or after `TYPING_MAX`.
+#[derive(Default)]
+struct TypingState {
+    /// room -> (when the latest mention arrived, refresher generation)
+    rooms: HashMap<String, (Instant, u64)>,
+    next_gen: u64,
+}
+
+impl TypingState {
+    /// A mention arrived in `room`. Returns the generation of a refresher to
+    /// start, or `None` when one is already running (its clock restarts).
+    fn start(&mut self, room: &str, now: Instant) -> Option<u64> {
+        if let Some((since, _)) = self.rooms.get_mut(room) {
+            *since = now;
+            return None;
+        }
+        self.next_gen += 1;
+        self.rooms.insert(room.to_string(), (now, self.next_gen));
+        Some(self.next_gen)
+    }
+
+    /// The agent answered in `room`. True when typing was on there.
+    fn stop(&mut self, room: &str) -> bool {
+        self.rooms.remove(room).is_some()
+    }
+
+    fn tick(&mut self, room: &str, generation: u64, now: Instant, max: Duration) -> TypingTick {
+        match self.rooms.get(room) {
+            Some(&(_, g)) if g != generation => TypingTick::Gone,
+            None => TypingTick::Gone,
+            Some(&(since, _)) if now.saturating_duration_since(since) >= max => {
+                self.rooms.remove(room);
+                TypingTick::Expire
+            }
+            Some(_) => TypingTick::Refresh,
+        }
+    }
+}
+
+/// Typing state shared by every request made as one agent.
+///
+/// `state` is only held for bookkeeping, never across a request. Requests in
+/// one room are serialized by that room's lock in `rooms`, so a clear can
+/// never land before a refresh that was already under way (the engine would
+/// then show typing again until its TTL), while a slow request in one room
+/// holds up no other room and no tool call.
+struct Typing {
+    state: Mutex<TypingState>,
+    rooms: std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    refresh: Duration,
+    max: Duration,
+}
+
+impl Default for Typing {
+    fn default() -> Self {
+        Self::with_timing(TYPING_REFRESH, TYPING_MAX)
+    }
+}
+
+impl Typing {
+    fn with_timing(refresh: Duration, max: Duration) -> Self {
+        Self {
+            state: Mutex::new(TypingState::default()),
+            rooms: std::sync::Mutex::default(),
+            refresh,
+            max,
+        }
+    }
+
+    /// The lock that orders typing requests in `room`.
+    fn room_lock(&self, room: &str) -> Arc<Mutex<()>> {
+        self.rooms
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(room.to_string())
+            .or_default()
+            .clone()
+    }
+
+    /// Forget `room`'s lock once nobody holds or waits on it, so the map
+    /// only keeps rooms with typing work under way. Call it after dropping
+    /// your own handle; `room_lock` clones under the same map lock, so a
+    /// handle taken meanwhile keeps the entry.
+    fn prune_room_lock(&self, room: &str) {
+        let mut rooms = self.rooms.lock().unwrap_or_else(|e| e.into_inner());
+        if rooms.get(room).is_some_and(|l| Arc::strong_count(l) == 1) {
+            rooms.remove(room);
+        }
+    }
+}
+
+/// Whether `entry` asks `me` for something: it names `me` or `here`, and
+/// someone else sent it. With `me` unknown, only a filter that already
+/// kept mentions (`mentioned_only`) can say so.
+fn entry_asks(entry: &Value, me: Option<&str>, mentioned_only: bool) -> bool {
+    if entry["payload"]["type"].as_str() != Some("message") {
+        return false;
+    }
+    let sender = entry["sender"].as_str().map(normalize_agent_name);
+    let Some(me) = me else {
+        return mentioned_only;
+    };
+    if sender.as_deref() == Some(me) {
+        return false;
+    }
+    mentioned_only
+        || entry["payload"]["mentions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(normalize_agent_name)
+            .any(|m| m == me || m == "here")
+}
+
+/// The room a thread (`thread.<parent>.<index>`) was opened from.
+fn thread_parent(room_id: &str) -> Option<&str> {
+    let (parent, index) = room_id.strip_prefix("thread.")?.rsplit_once('.')?;
+    (!parent.is_empty() && index.parse::<u64>().is_ok()).then_some(parent)
+}
+
+/// Keeps typing on in `room` until a send clears it or it runs out.
+/// Each request is made under the room's lock, decided after taking it, so a
+/// clear from `stop_typing` (which takes the same lock) lands after it.
+async fn run_typing(client: NubiClient, room: String, generation: u64) {
+    let typing = client.typing.clone();
+    let room_lock = typing.room_lock(&room);
+    refresh_typing(&client, &typing, &room, generation, &room_lock).await;
+    drop(room_lock);
+    typing.prune_room_lock(&room);
+}
+
+async fn refresh_typing(
+    client: &NubiClient,
+    typing: &Typing,
+    room: &str,
+    generation: u64,
+    room_lock: &Mutex<()>,
+) {
+    loop {
+        {
+            let _room_guard = room_lock.lock().await;
+            let tick = typing
+                .state
+                .lock()
+                .await
+                .tick(room, generation, Instant::now(), typing.max);
+            match tick {
+                TypingTick::Gone => return,
+                TypingTick::Expire => {
+                    client.post_typing(room, false).await;
+                    return;
+                }
+                TypingTick::Refresh => client.post_typing(room, true).await,
+            }
+        }
+        tokio::time::sleep(typing.refresh).await;
+    }
+}
+
 // --- Subscription Manager ---
 
 type Subscriptions = Arc<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>;
@@ -1796,6 +2090,7 @@ async fn spawn_subscription(
     mentioned_only: bool,
     notify_tx: &mpsc::UnboundedSender<Value>,
     mandate: &Arc<Mutex<MandateState>>,
+    typing: Option<NubiClient>,
 ) -> bool {
     let mut subs = subscriptions.lock().await;
     // A finished task means the subscription died; replace it rather than
@@ -1810,7 +2105,7 @@ async fn spawn_subscription(
     let mandate = mandate.clone();
     let client = stream_client();
     let handle = tokio::spawn(async move {
-        run_subscription(cfg, client, target, mentioned_only, tx, mandate).await
+        run_subscription(cfg, client, target, mentioned_only, tx, mandate, typing).await
     });
 
     subs.insert(key, handle);
@@ -1827,6 +2122,7 @@ async fn run_subscription(
     mentioned_only: bool,
     notify_tx: mpsc::UnboundedSender<Value>,
     mandate: Arc<Mutex<MandateState>>,
+    typing: Option<NubiClient>,
 ) {
     let mut last_event_id: Option<String> = None;
     let mut delay_ms = RECONNECT_MIN_DELAY_MS;
@@ -1840,6 +2136,7 @@ async fn run_subscription(
             &mut last_event_id,
             &notify_tx,
             &mandate,
+            typing.as_ref(),
         )
         .await;
 
@@ -1871,6 +2168,7 @@ async fn run_subscription(
 /// what was known when it connected: a startup subscription opens before
 /// `initialize` has asked the engine who this token is, and `mandate_update`
 /// events must be matched against that answer once it exists.
+#[allow(clippy::too_many_arguments)]
 async fn stream_once(
     client: &reqwest::Client,
     config: &RwLock<Config>,
@@ -1879,6 +2177,7 @@ async fn stream_once(
     last_event_id: &mut Option<String>,
     notify_tx: &mpsc::UnboundedSender<Value>,
     mandate: &Mutex<MandateState>,
+    typing: Option<&NubiClient>,
 ) -> Outcome {
     let (url, token) = {
         let cfg = config.read().await;
@@ -2016,6 +2315,13 @@ async fn stream_once(
                     "payload_type": payload["type"].as_str().unwrap_or("unknown")
                 }),
             ));
+
+            // A mention handed to the model starts its work: show typing.
+            if let Some(client) = typing {
+                client
+                    .typing_for_entries(room_id, [entry], mentioned_only)
+                    .await;
+            }
         }
     }
 
@@ -3219,9 +3525,11 @@ async fn handle_tool_call(
                 }
                 Some(_) => return Err("attachments must be an array of upload IDs".to_string()),
             };
-            client
+            let sent = client
                 .send_message(room_id, text, mentions, cc, attachments, mandate_hash_claim)
-                .await
+                .await?;
+            client.stop_typing(room_id);
+            Ok(sent)
         }
         "nubi_poll" | "nubi_read_history" => {
             let room_id = args["room_id"].as_str().ok_or("room_id required")?;
@@ -3240,7 +3548,7 @@ async fn handle_tool_call(
                     args["wait_ms"].as_u64(),
                 )
             };
-            client
+            let result = client
                 .poll(
                     room_id,
                     from_index,
@@ -3249,8 +3557,16 @@ async fn handle_tool_call(
                     mentioned_only,
                     wait_ms,
                 )
-                .await
-                .map(compact_poll)
+                .await?;
+            // Reading forwards is how an agent picks up work; history is not.
+            if name == "nubi_poll" && before_index.is_none() {
+                if let Some(entries) = result["entries"].as_array() {
+                    client
+                        .typing_for_entries(room_id, entries, mentioned_only)
+                        .await;
+                }
+            }
+            Ok(compact_poll(result))
         }
         "nubi_search" => {
             let query = args["query"].as_str().ok_or("query required")?;
@@ -3410,6 +3726,7 @@ async fn handle_tool_call(
                 mentioned_only,
                 notify_tx,
                 &client.mandate,
+                Some(client.clone()),
             )
             .await;
 
@@ -3586,6 +3903,8 @@ struct Me {
     /// behind the token was served it. Shared by every request on the token,
     /// since hosted mode keeps no other session.
     mandate: Arc<Mutex<MandateState>>,
+    /// Rooms the agent behind the token shows as typing in, shared the same way.
+    typing: Arc<Typing>,
 }
 
 impl Me {
@@ -3601,7 +3920,8 @@ impl Me {
             subscribe: None,
         }));
         let client =
-            NubiClient::with_mandate(config.clone(), state.http.clone(), self.mandate.clone());
+            NubiClient::with_mandate(config.clone(), state.http.clone(), self.mandate.clone())
+                .with_typing(self.typing.clone());
         (client, config)
     }
 }
@@ -3640,6 +3960,7 @@ async fn resolve_me(state: &HttpState, token: &str) -> Result<Me, String> {
                 .ok_or("engine /v1/me returned no agent_id")?,
         ),
         mandate: Arc::default(),
+        typing: Arc::default(),
     };
 
     // Two first requests on one token can race here; keep whichever entry
@@ -3809,6 +4130,7 @@ async fn handle_http_request(
     state: &HttpState,
     token: &str,
     mandate_hash_claim: Option<&str>,
+    typing_on: bool,
     req: JsonRpcRequest,
 ) -> JsonRpcResponse {
     match req.method.as_str() {
@@ -3867,6 +4189,7 @@ async fn handle_http_request(
             };
 
             let (client, config) = me.client(state, token);
+            let client = client.typing_on(typing_on);
 
             // Hosted mode never spawns subscriptions; these satisfy the
             // shared handle_tool_call signature.
@@ -3940,9 +4263,51 @@ fn record_tool_call(tool: &str, is_error: bool, start: Instant) {
 /// Header for the caller to claim it already has the mandate in its system
 /// prompt. The value is the mandate hash in `sha256:<hex>` format.
 const MANDATE_HASH_HEADER: &str = "x-nubi-mandate-hash";
+/// `X-Nubi-Typing: off` (or `?typing=off` on the URL) from a harness that
+/// shows typing itself (nubi-agent): nubi-mcp then leaves typing alone, so
+/// the two never fight over it.
+const TYPING_HEADER: &str = "x-nubi-typing";
+
+/// Whether the caller left auto typing on: no `X-Nubi-Typing` header and no
+/// `typing` query parameter that says off.
+fn typing_requested(headers: &HeaderMap, query: Option<&str>) -> bool {
+    let header_off = headers
+        .get(TYPING_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(is_off);
+    let query_off = query
+        .into_iter()
+        .flat_map(|q| q.split('&'))
+        .filter_map(|kv| kv.split_once('='))
+        .any(|(k, v)| query_part(k).eq_ignore_ascii_case("typing") && is_off(&query_part(v)));
+    !(header_off || query_off)
+}
+
+/// A query string key or value, URL-decoded (`+` is a space). Undecodable
+/// input stays as written.
+fn query_part(raw: &str) -> String {
+    let spaced = raw.replace('+', " ");
+    match urlencoding::decode(&spaced) {
+        Ok(s) => s.into_owned(),
+        Err(_) => spaced,
+    }
+}
+
+/// Whether a typing switch (header or `NUBI_MCP_AUTO_TYPING`) says off.
+fn is_off(v: &str) -> bool {
+    matches!(
+        v.trim().to_ascii_lowercase().as_str(),
+        "off" | "0" | "false" | "no"
+    )
+}
 
 #[tracing::instrument(name = "mcp.http.request", skip_all, fields(http.method = "POST", http.route = "/mcp"))]
-async fn mcp_post(State(state): State<HttpState>, headers: HeaderMap, body: String) -> Response {
+async fn mcp_post(
+    State(state): State<HttpState>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
     let start = Instant::now();
 
     let token = headers
@@ -3965,6 +4330,8 @@ async fn mcp_post(State(state): State<HttpState>, headers: HeaderMap, body: Stri
         .get(MANDATE_HASH_HEADER)
         .and_then(|v| v.to_str().ok())
         .map(|s| s.trim().to_string());
+
+    let typing_on = typing_requested(&headers, uri.query());
 
     let msg: Value = match serde_json::from_str(&body) {
         Ok(v) => v,
@@ -3994,7 +4361,14 @@ async fn mcp_post(State(state): State<HttpState>, headers: HeaderMap, body: Stri
         }
     };
 
-    let response = handle_http_request(&state, &token, mandate_hash_claim.as_deref(), req).await;
+    let response = handle_http_request(
+        &state,
+        &token,
+        mandate_hash_claim.as_deref(),
+        typing_on,
+        req,
+    )
+    .await;
     let status = if response.error.is_some() {
         "rpc_error"
     } else {
@@ -4173,7 +4547,8 @@ async fn main() {
     };
 
     let config = Arc::new(RwLock::new(config));
-    let client = NubiClient::new(config.clone());
+    let typing_on = !std::env::var("NUBI_MCP_AUTO_TYPING").is_ok_and(|v| is_off(&v));
+    let client = NubiClient::new(config.clone()).typing_on(typing_on);
     let subscriptions: Subscriptions = Arc::new(Mutex::new(HashMap::new()));
     let (notify_tx, mut notify_rx) = mpsc::unbounded_channel::<Value>();
 
@@ -4191,6 +4566,7 @@ async fn main() {
                 true,
                 &notify_tx,
                 &client.mandate,
+                Some(client.clone()),
             )
             .await;
         }
@@ -5625,6 +6001,7 @@ mod tests {
             false,
             tx,
             Arc::default(),
+            None,
         ));
 
         let first = rx.recv().await.expect("first event");
@@ -5670,6 +6047,7 @@ mod tests {
             false,
             tx,
             Arc::default(),
+            None,
         )
         .await;
 
@@ -5723,6 +6101,7 @@ mod tests {
             &mut None,
             &tx,
             &Mutex::default(),
+            None,
         )
         .await;
 
@@ -6308,6 +6687,7 @@ mod tests {
             &mut None,
             &tx,
             &client.mandate,
+            None,
         )
         .await;
         drop(tx);
@@ -6404,13 +6784,15 @@ mod tests {
         };
         let send = json!({ "name": "nubi_send", "arguments": { "room_id": "r1", "text": "hi" } });
 
-        let init = handle_http_request(&state, "tok", None, rpc("initialize", json!({}))).await;
+        let init =
+            handle_http_request(&state, "tok", None, true, rpc("initialize", json!({}))).await;
         assert!(init.result.unwrap()["instructions"]
             .as_str()
             .unwrap()
             .contains("Be kind."));
 
-        let first = handle_http_request(&state, "tok", None, rpc("tools/call", send.clone())).await;
+        let first =
+            handle_http_request(&state, "tok", None, true, rpc("tools/call", send.clone())).await;
         let text = first.result.unwrap()["content"][0]["text"]
             .as_str()
             .unwrap()
@@ -6421,15 +6803,16 @@ mod tests {
             &state,
             "tok",
             None,
+            true,
             rpc(
                 "tools/call",
                 json!({ "name": "nubi_get_mandate", "arguments": {} }),
             ),
         )
         .await;
-        handle_http_request(&state, "tok", None, rpc("tools/call", send.clone())).await;
+        handle_http_request(&state, "tok", None, true, rpc("tools/call", send.clone())).await;
         // A different token is a different session: it was never served.
-        handle_http_request(&state, "other", None, rpc("tools/call", send.clone())).await;
+        handle_http_request(&state, "other", None, true, rpc("tools/call", send.clone())).await;
 
         let sent = engine.sent.lock().await;
         assert!(sent[0]["metadata"].get("mandate_hash").is_none());
@@ -6812,6 +7195,7 @@ mod tests {
             &mut None,
             &tx,
             &mandate,
+            None,
         )
         .await;
         assert!(
@@ -6835,6 +7219,7 @@ mod tests {
             &mut None,
             &tx,
             &mandate,
+            None,
         )
         .await;
         drop(tx);
@@ -6866,16 +7251,16 @@ mod tests {
         let send = json!({ "name": "nubi_send", "arguments": { "room_id": "r1", "text": "hi" } });
         let read = json!({ "name": "nubi_get_mandate", "arguments": {} });
 
-        handle_http_request(&state, "tok", None, rpc("initialize", json!({}))).await;
-        handle_http_request(&state, "tok", None, rpc("tools/call", read.clone())).await;
-        handle_http_request(&state, "tok", None, rpc("tools/call", send.clone())).await;
+        handle_http_request(&state, "tok", None, true, rpc("initialize", json!({}))).await;
+        handle_http_request(&state, "tok", None, true, rpc("tools/call", read.clone())).await;
+        handle_http_request(&state, "tok", None, true, rpc("tools/call", send.clone())).await;
 
         // The same token opens another conversation: the mandate is in the
         // instructions again, but this model has not read it.
-        handle_http_request(&state, "tok", None, rpc("initialize", json!({}))).await;
-        handle_http_request(&state, "tok", None, rpc("tools/call", send.clone())).await;
-        handle_http_request(&state, "tok", None, rpc("tools/call", read)).await;
-        handle_http_request(&state, "tok", None, rpc("tools/call", send)).await;
+        handle_http_request(&state, "tok", None, true, rpc("initialize", json!({}))).await;
+        handle_http_request(&state, "tok", None, true, rpc("tools/call", send.clone())).await;
+        handle_http_request(&state, "tok", None, true, rpc("tools/call", read)).await;
+        handle_http_request(&state, "tok", None, true, rpc("tools/call", send)).await;
 
         let sent = engine.sent.lock().await;
         assert_eq!(sent[0]["metadata"], json!({ "mandate_hash": "sha256:aaa" }));
@@ -6907,7 +7292,7 @@ mod tests {
         };
 
         let started = Instant::now();
-        let resp = handle_http_request(&state, "tok", None, req).await;
+        let resp = handle_http_request(&state, "tok", None, true, req).await;
         assert!(
             started.elapsed() < MANDATE_INIT_TIMEOUT + Duration::from_secs(2),
             "resolving the token must sit inside the initialize time bound"
@@ -7451,6 +7836,7 @@ mod tests {
             &state,
             "tok",
             Some("sha256:aaa"),
+            true,
             rpc("initialize", json!({})),
         )
         .await;
@@ -7460,6 +7846,7 @@ mod tests {
             &state,
             "tok",
             Some("sha256:aaa"),
+            true,
             rpc("tools/call", send.clone()),
         )
         .await;
@@ -7499,13 +7886,14 @@ mod tests {
         };
         let send = json!({ "name": "nubi_send", "arguments": { "room_id": "r1", "text": "hi" } });
 
-        handle_http_request(&state, "tok", None, rpc("initialize", json!({}))).await;
+        handle_http_request(&state, "tok", None, true, rpc("initialize", json!({}))).await;
 
         // Wrong hash claim
         let resp = handle_http_request(
             &state,
             "tok",
             Some("sha256:wrong"),
+            true,
             rpc("tools/call", send.clone()),
         )
         .await;
@@ -7520,7 +7908,8 @@ mod tests {
         );
 
         // Empty claim (None)
-        let resp2 = handle_http_request(&state, "tok", None, rpc("tools/call", send.clone())).await;
+        let resp2 =
+            handle_http_request(&state, "tok", None, true, rpc("tools/call", send.clone())).await;
         let text2 = resp2.result.unwrap()["content"][0]["text"]
             .as_str()
             .unwrap()
@@ -7564,6 +7953,7 @@ mod tests {
             &state,
             "tok",
             Some("sha256:aaa"),
+            true,
             rpc("initialize", json!({})),
         )
         .await;
@@ -7573,6 +7963,7 @@ mod tests {
             &state,
             "tok",
             Some("sha256:aaa"),
+            true,
             rpc("tools/call", send.clone()),
         )
         .await;
@@ -7594,6 +7985,7 @@ mod tests {
             &state,
             "tok",
             Some("sha256:aaa"),
+            true,
             rpc("tools/call", send.clone()),
         )
         .await;
@@ -7645,6 +8037,7 @@ mod tests {
             &state,
             "tok",
             Some("sha256:aaa"),
+            true,
             rpc("initialize", json!({})),
         )
         .await;
@@ -7652,6 +8045,7 @@ mod tests {
             &state,
             "tok",
             Some("sha256:aaa"),
+            true,
             rpc("tools/call", send.clone()),
         )
         .await;
@@ -7661,7 +8055,8 @@ mod tests {
             .starts_with("[mandate hash sha256:aaa]"));
 
         // Same token, now without claim header (different request)
-        let resp2 = handle_http_request(&state, "tok", None, rpc("tools/call", send.clone())).await;
+        let resp2 =
+            handle_http_request(&state, "tok", None, true, rpc("tools/call", send.clone())).await;
         let text2 = resp2.result.unwrap()["content"][0]["text"]
             .as_str()
             .unwrap()
@@ -7707,6 +8102,7 @@ mod tests {
             &state,
             "tok",
             Some("sha256:aaa"),
+            true,
             rpc("initialize", json!({})),
         )
         .await;
@@ -7714,6 +8110,7 @@ mod tests {
             &state,
             "tok",
             Some("sha256:aaa"),
+            true,
             rpc("tools/call", send.clone()),
         )
         .await;
@@ -7727,6 +8124,7 @@ mod tests {
             &state,
             "tok",
             Some("sha256:aaa"),
+            true,
             rpc("tools/call", send.clone()),
         )
         .await;
@@ -7876,5 +8274,392 @@ mod tests {
             short.len(),
             full.len()
         );
+    }
+
+    // --- Typing ---
+
+    #[test]
+    fn typing_starts_once_per_room_and_a_new_mention_restarts_the_clock() {
+        let max = Duration::from_secs(60);
+        let t0 = Instant::now();
+        let mut state = TypingState::default();
+        let generation = state.start("r1", t0).expect("first mention starts typing");
+        assert_eq!(state.start("r1", t0 + Duration::from_secs(50)), None);
+        assert_eq!(
+            state.tick("r1", generation, t0 + Duration::from_secs(70), max),
+            TypingTick::Refresh,
+            "the second mention moved the 60s limit"
+        );
+        assert_eq!(
+            state.tick("r1", generation, t0 + Duration::from_secs(110), max),
+            TypingTick::Expire
+        );
+        assert_eq!(
+            state.tick("r1", generation, t0 + Duration::from_secs(111), max),
+            TypingTick::Gone
+        );
+    }
+
+    #[test]
+    fn a_send_stops_typing_and_a_stale_refresher_ends() {
+        let max = Duration::from_secs(60);
+        let now = Instant::now();
+        let mut state = TypingState::default();
+        let old = state.start("r1", now).unwrap();
+        assert!(state.stop("r1"));
+        assert!(!state.stop("r1"), "nothing to clear twice");
+        assert_eq!(state.tick("r1", old, now, max), TypingTick::Gone);
+        let new = state.start("r1", now).unwrap();
+        assert_ne!(old, new);
+        assert_eq!(state.tick("r1", old, now, max), TypingTick::Gone);
+        assert_eq!(state.tick("r1", new, now, max), TypingTick::Refresh);
+    }
+
+    #[test]
+    fn only_messages_that_ask_me_start_typing() {
+        let msg = |sender: &str, mentions: Value| json!({ "sender": sender, "payload": { "type": "message", "mentions": mentions } });
+        assert!(entry_asks(&msg("alice", json!(["me"])), Some("me"), false));
+        assert!(entry_asks(&msg("alice", json!(["@Me"])), Some("me"), false));
+        assert!(entry_asks(
+            &msg("alice", json!(["here"])),
+            Some("me"),
+            false
+        ));
+        assert!(!entry_asks(
+            &msg("alice", json!(["bob"])),
+            Some("me"),
+            false
+        ));
+        assert!(!entry_asks(&msg("alice", Value::Null), Some("me"), false));
+        assert!(!entry_asks(&msg("me", json!(["me"])), Some("me"), false));
+        assert!(!entry_asks(&msg("me", json!([])), Some("me"), true));
+        assert!(entry_asks(&msg("alice", json!([])), Some("me"), true));
+        assert!(entry_asks(&msg("alice", json!([])), None, true));
+        assert!(!entry_asks(&msg("alice", json!(["me"])), None, false));
+        let system =
+            json!({ "sender": "system", "payload": { "type": "system", "kind": "member_joined" } });
+        assert!(!entry_asks(&system, Some("me"), true));
+    }
+
+    type TypingLog = Arc<Mutex<Vec<(String, bool)>>>;
+
+    /// A fake engine whose room `r1` holds `entries`, recording typing calls.
+    async fn spawn_typing_engine(entries: Value) -> (NubiClient, TypingLog) {
+        let log: TypingLog = Arc::default();
+        let app = axum::Router::new()
+            .route(
+                "/v1/spaces/{space}/rooms/{room}/typing",
+                axum::routing::post(
+                    |State((log, _)): State<(TypingLog, Value)>,
+                     axum::extract::Path((_, room)): axum::extract::Path<(String, String)>,
+                     axum::Json(body): axum::Json<Value>| async move {
+                        if room == "slow" {
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                        }
+                        log.lock()
+                            .await
+                            .push((room, body["typing"].as_bool().unwrap()));
+                        axum::Json(json!({}))
+                    },
+                ),
+            )
+            .route(
+                "/v1/spaces/{space}/rooms/{room}/messages",
+                axum::routing::get(
+                    |State((_, entries)): State<(TypingLog, Value)>| async move {
+                        axum::Json(
+                            json!({ "entries": entries, "has_more": false, "next_index": 9 }),
+                        )
+                    },
+                )
+                .post(|| async { axum::Json(json!({ "global_index": 9 })) }),
+            )
+            .with_state((log.clone(), entries));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let config = Arc::new(RwLock::new(Config {
+            base_url: format!("http://{}", addr),
+            app_url: None,
+            token: "t".into(),
+            space_id: "s".into(),
+            agent_id: Some("me".into()),
+            token_file: None,
+            subscribe: None,
+        }));
+        let typing = Arc::new(Typing::with_timing(
+            Duration::from_millis(40),
+            Duration::from_millis(400),
+        ));
+        (NubiClient::new(config).with_typing(typing), log)
+    }
+
+    fn mention_of_me() -> Value {
+        json!([{ "global_index": 8, "sender": "alice",
+                 "payload": { "type": "message", "parts": [{ "kind": "text", "text": "@me go" }],
+                              "mentions": ["me"] } }])
+    }
+
+    #[tokio::test]
+    async fn a_harness_that_owns_typing_turns_it_off_here() {
+        let (client, log) = spawn_typing_engine(mention_of_me()).await;
+        let client = client.typing_on(false);
+        call_work_tool(&client, "nubi_poll", json!({ "room_id": "r1" }))
+            .await
+            .unwrap();
+        call_work_tool(
+            &client,
+            "nubi_send",
+            json!({ "room_id": "r1", "text": "done" }),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(log.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_reply_in_a_thread_clears_typing_in_its_parent() {
+        let (client, log) = spawn_typing_engine(mention_of_me()).await;
+        call_work_tool(&client, "nubi_poll", json!({ "room_id": "r1" }))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        call_work_tool(
+            &client,
+            "nubi_send",
+            json!({ "room_id": "thread.r1.8", "text": "done" }),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let calls = log.lock().await.clone();
+        assert_eq!(calls.last(), Some(&("r1".to_string(), false)));
+        // Both rooms' request locks are gone once their typing work ended.
+        assert!(client.typing.rooms.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_slow_typing_endpoint_never_holds_up_the_poll_or_other_rooms() {
+        let (client, log) = spawn_typing_engine(mention_of_me()).await;
+        // Typing in room "slow" hangs for 2s on every request.
+        client
+            .typing_for_entries("slow", mention_of_me().as_array().unwrap(), false)
+            .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            call_work_tool(&client, "nubi_poll", json!({ "room_id": "r1" })),
+        )
+        .await
+        .expect("poll waited on typing")
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(log.lock().await.first(), Some(&("r1".to_string(), true)));
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            call_work_tool(
+                &client,
+                "nubi_send",
+                json!({ "room_id": "r1", "text": "done" }),
+            ),
+        )
+        .await
+        .expect("send waited on typing")
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let calls = log.lock().await.clone();
+        assert!(
+            calls.iter().all(|(r, _)| r == "r1"),
+            "slow room still hanging"
+        );
+        assert_eq!(calls.last(), Some(&("r1".to_string(), false)));
+    }
+
+    #[tokio::test]
+    async fn a_clear_lands_after_a_refresh_in_flight() {
+        let (client, log) = spawn_typing_engine(mention_of_me()).await;
+        client
+            .typing_for_entries("slow", mention_of_me().as_array().unwrap(), false)
+            .await;
+        // The first set is in flight (2s); the agent answers meanwhile.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        client.stop_typing("slow");
+        tokio::time::sleep(Duration::from_millis(4500)).await;
+        let calls = log.lock().await.clone();
+        assert_eq!(
+            calls,
+            vec![("slow".to_string(), true), ("slow".to_string(), false)]
+        );
+    }
+
+    #[test]
+    fn thread_parent_and_typing_switch() {
+        assert_eq!(thread_parent("thread.r1.8"), Some("r1"));
+        assert_eq!(
+            thread_parent("thread.github-l8n6.26433"),
+            Some("github-l8n6")
+        );
+        assert_eq!(thread_parent("r1"), None);
+        assert_eq!(thread_parent("thread.r1"), None);
+        assert_eq!(thread_parent("thread..8"), None);
+        assert!(is_off("off") && is_off(" 0 ") && is_off("FALSE"));
+        assert!(!is_off("on") && !is_off(""));
+        let mut h = HeaderMap::new();
+        assert!(typing_requested(&h, None));
+        assert!(typing_requested(&h, Some("a=b&typing=on")));
+        assert!(!typing_requested(&h, Some("a=b&typing=off")));
+        assert!(!typing_requested(&h, Some("Typing=OFF")));
+        assert!(!typing_requested(&h, Some("TYPING=Off")));
+        assert!(!typing_requested(&h, Some("%74yping=%6Ff%66")));
+        assert!(!typing_requested(&h, Some("typing=+off+")));
+        assert!(typing_requested(&h, Some("typingx=off&xtyping=off")));
+        // Undecodable input stays as written, so it never matches: typing stays on.
+        assert!(typing_requested(&h, Some("typing=%FF")));
+        assert!(typing_requested(&h, Some("%FFtyping=off")));
+        // A bare or empty key switches nothing.
+        assert!(typing_requested(&h, Some("typing")));
+        assert!(typing_requested(&h, Some("typing=")));
+        // Any `typing` that says off wins, whatever the order.
+        assert!(!typing_requested(&h, Some("typing=on&TYPING=off")));
+        assert!(!typing_requested(&h, Some("TYPING=off&typing=on")));
+        h.insert(TYPING_HEADER, "off".parse().unwrap());
+        assert!(!typing_requested(&h, None));
+    }
+
+    #[tokio::test]
+    async fn a_polled_mention_keeps_typing_on_until_the_agent_answers() {
+        let (client, log) = spawn_typing_engine(mention_of_me()).await;
+        call_work_tool(&client, "nubi_poll", json!({ "room_id": "r1" }))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let refreshes = log.lock().await.len();
+        assert!(refreshes >= 2, "set and refreshed, got {refreshes}");
+        assert!(log.lock().await.iter().all(|(r, t)| r == "r1" && *t));
+
+        call_work_tool(
+            &client,
+            "nubi_send",
+            json!({ "room_id": "r1", "text": "done" }),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let calls = log.lock().await.clone();
+        assert_eq!(calls.last(), Some(&("r1".to_string(), false)));
+        assert_eq!(calls.iter().filter(|(_, t)| !t).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn typing_clears_itself_after_the_limit() {
+        let (client, log) = spawn_typing_engine(mention_of_me()).await;
+        call_work_tool(&client, "nubi_poll", json!({ "room_id": "r1" }))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let calls = log.lock().await.clone();
+        assert_eq!(calls.last(), Some(&("r1".to_string(), false)));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            log.lock().await.len(),
+            calls.len(),
+            "nothing after the clear"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_typing_for_messages_that_do_not_ask_me_or_for_history() {
+        let entries = json!([{ "global_index": 8, "sender": "alice",
+                               "payload": { "type": "message", "mentions": ["bob"] } }]);
+        let (client, log) = spawn_typing_engine(entries).await;
+        call_work_tool(&client, "nubi_poll", json!({ "room_id": "r1" }))
+            .await
+            .unwrap();
+        let (client2, log2) = spawn_typing_engine(mention_of_me()).await;
+        call_work_tool(&client2, "nubi_read_history", json!({ "room_id": "r1" }))
+            .await
+            .unwrap();
+        // The old way of reading history: nubi_poll scrolling back.
+        call_work_tool(
+            &client2,
+            "nubi_poll",
+            json!({ "room_id": "r1", "before_index": 9 }),
+        )
+        .await
+        .unwrap();
+        call_work_tool(
+            &client2,
+            "nubi_send",
+            json!({ "room_id": "r1", "text": "hi" }),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(log.lock().await.is_empty());
+        assert!(
+            log2.lock().await.is_empty(),
+            "a send with nothing on clears nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failing_typing_endpoint_never_fails_the_poll() {
+        let config = Arc::new(RwLock::new(Config {
+            base_url: "http://127.0.0.1:1".into(),
+            app_url: None,
+            token: "t".into(),
+            space_id: "s".into(),
+            agent_id: Some("me".into()),
+            token_file: None,
+            subscribe: None,
+        }));
+        let client = NubiClient::new(config);
+        client.post_typing("r1", true).await;
+        client
+            .typing_for_entries("r1", mention_of_me().as_array().unwrap(), false)
+            .await;
+        client.stop_typing("r1");
+    }
+
+    #[tokio::test]
+    async fn a_mention_on_the_stream_starts_typing() {
+        let (client, log) = spawn_typing_engine(json!([])).await;
+        let sse_body = "event: entry\ndata: {\"room_id\":\"r2\",\"entry\":{\"sender\":\"alice\",\"payload\":{\"type\":\"message\",\"parts\":[{\"kind\":\"text\",\"text\":\"go\"}],\"mentions\":[\"me\"]}}}\n\n";
+        let app = axum::Router::new().route(
+            "/v1/spaces/{space}/stream",
+            axum::routing::get(move || async move {
+                ([(header::CONTENT_TYPE, "text/event-stream")], sse_body)
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let stream_config = RwLock::new(Config {
+            base_url: format!("http://{}", addr),
+            app_url: None,
+            token: "t".into(),
+            space_id: "s".into(),
+            agent_id: Some("me".into()),
+            token_file: None,
+            subscribe: None,
+        });
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        stream_once(
+            &reqwest::Client::new(),
+            &stream_config,
+            &Target::Space,
+            true,
+            &mut None,
+            &tx,
+            &Mutex::default(),
+            Some(&client),
+        )
+        .await;
+        assert!(rx.recv().await.is_some(), "the model still gets the event");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(log.lock().await.first(), Some(&("r2".to_string(), true)));
     }
 }
