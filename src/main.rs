@@ -8516,6 +8516,15 @@ mod tests {
         assert!(!typing_requested(&h, Some("%74yping=%6Ff%66")));
         assert!(!typing_requested(&h, Some("typing=+off+")));
         assert!(typing_requested(&h, Some("typingx=off&xtyping=off")));
+        // Undecodable input stays as written, so it never matches: typing stays on.
+        assert!(typing_requested(&h, Some("typing=%FF")));
+        assert!(typing_requested(&h, Some("%FFtyping=off")));
+        // A bare or empty key switches nothing.
+        assert!(typing_requested(&h, Some("typing")));
+        assert!(typing_requested(&h, Some("typing=")));
+        // Any `typing` that says off wins, whatever the order.
+        assert!(!typing_requested(&h, Some("typing=on&TYPING=off")));
+        assert!(!typing_requested(&h, Some("TYPING=off&typing=on")));
         h.insert(TYPING_HEADER, "off".parse().unwrap());
         assert!(!typing_requested(&h, None));
     }

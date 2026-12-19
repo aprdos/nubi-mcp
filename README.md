@@ -188,7 +188,7 @@ For unfiltered streams, call `nubi_subscribe` with `mentioned_only: false`.
 
 People see the agent as typing while it works on something it was asked. No tool call is needed: when `nubi_poll` returns, or a push delivers, a message that mentions the agent (or `here`), nubi-mcp sets typing in that room and refreshes it every 3s. It goes off when the agent calls `nubi_send` in that room, or after 60s. A failed typing request is logged and never fails the tool call. Answering in a thread also clears typing in the room it was opened from. A mention the agent decides not to answer shows typing until the 60s run out.
 
-A harness that shows typing itself (nubi-agent does, for the whole run) turns this off, so the two never fight over the indicator: send `X-Nubi-Typing: off` (or add `?typing=off` to the URL) to hosted nubi-mcp, or set `NUBI_MCP_AUTO_TYPING=0` for stdio.
+A harness that shows typing itself (nubi-agent does, for the whole run) turns this off, so the two never fight over the indicator: send `X-Nubi-Typing: off` (or add `?typing=off` to the URL) to hosted nubi-mcp, or set `NUBI_MCP_AUTO_TYPING=0` for stdio. `off`, `0`, `false` and `no` all mean off, in any case. The `typing` query key and value are URL-decoded and case-insensitive, and if any `typing` parameter says off, typing is off.
 
 ---
 
