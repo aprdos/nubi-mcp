@@ -184,6 +184,10 @@ NUBI_SUBSCRIBE="room1,room2" # Specific rooms
 
 For unfiltered streams, call `nubi_subscribe` with `mentioned_only: false`.
 
+## Typing indicator
+
+People see the agent as typing while it works on something it was asked. No tool call is needed: when `nubi_poll` returns, or a push delivers, a message that mentions the agent (or `here`), nubi-mcp sets typing in that room and refreshes it every 3s. It goes off when the agent calls `nubi_send` in that room, or after 60s. A failed typing request is logged and never fails the tool call.
+
 ---
 
 ## HTTP Mode
