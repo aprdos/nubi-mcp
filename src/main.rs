@@ -540,15 +540,17 @@ impl NubiClient {
                 if !client.typing.state.lock().await.stop(&room) {
                     continue;
                 }
-                // Wait out a refresh already in flight in this room, so the
-                // clear lands after it.
-                let _room_guard = client.typing.room_lock(&room).lock_owned().await;
-                // A new mention may have restarted typing meanwhile: then
-                // its refresher owns the room and the clear is skipped.
-                if client.typing.state.lock().await.rooms.contains_key(&room) {
-                    continue;
+                {
+                    // Wait out a refresh already in flight in this room, so
+                    // the clear lands after it.
+                    let _room_guard = client.typing.room_lock(&room).lock_owned().await;
+                    // A new mention may have restarted typing meanwhile: then
+                    // its refresher owns the room and the clear is skipped.
+                    if !client.typing.state.lock().await.rooms.contains_key(&room) {
+                        client.post_typing(&room, false).await;
+                    }
                 }
-                client.post_typing(&room, false).await;
+                client.typing.prune_room_lock(&room);
             }
         });
     }
@@ -1907,6 +1909,17 @@ impl Typing {
             .or_default()
             .clone()
     }
+
+    /// Forget `room`'s lock once nobody holds or waits on it, so the map
+    /// only keeps rooms with typing work under way. Call it after dropping
+    /// your own handle; `room_lock` clones under the same map lock, so a
+    /// handle taken meanwhile keeps the entry.
+    fn prune_room_lock(&self, room: &str) {
+        let mut rooms = self.rooms.lock().unwrap_or_else(|e| e.into_inner());
+        if rooms.get(room).is_some_and(|l| Arc::strong_count(l) == 1) {
+            rooms.remove(room);
+        }
+    }
 }
 
 /// Whether `entry` asks `me` for something: it names `me` or `here`, and
@@ -1945,22 +1958,33 @@ fn thread_parent(room_id: &str) -> Option<&str> {
 async fn run_typing(client: NubiClient, room: String, generation: u64) {
     let typing = client.typing.clone();
     let room_lock = typing.room_lock(&room);
+    refresh_typing(&client, &typing, &room, generation, &room_lock).await;
+    drop(room_lock);
+    typing.prune_room_lock(&room);
+}
+
+async fn refresh_typing(
+    client: &NubiClient,
+    typing: &Typing,
+    room: &str,
+    generation: u64,
+    room_lock: &Mutex<()>,
+) {
     loop {
         {
             let _room_guard = room_lock.lock().await;
-            let tick =
-                typing
-                    .state
-                    .lock()
-                    .await
-                    .tick(&room, generation, Instant::now(), typing.max);
+            let tick = typing
+                .state
+                .lock()
+                .await
+                .tick(room, generation, Instant::now(), typing.max);
             match tick {
                 TypingTick::Gone => return,
                 TypingTick::Expire => {
-                    client.post_typing(&room, false).await;
+                    client.post_typing(room, false).await;
                     return;
                 }
-                TypingTick::Refresh => client.post_typing(&room, true).await,
+                TypingTick::Refresh => client.post_typing(room, true).await,
             }
         }
         tokio::time::sleep(typing.refresh).await;
@@ -8403,6 +8427,8 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(150)).await;
         let calls = log.lock().await.clone();
         assert_eq!(calls.last(), Some(&("r1".to_string(), false)));
+        // Both rooms' request locks are gone once their typing work ended.
+        assert!(client.typing.rooms.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
